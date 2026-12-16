@@ -57,7 +57,7 @@ export async function runCycle(config: CrewConfig, handle: RunHandle): Promise<v
   const pending = state.tasks
     .filter(
       (task) =>
-        task.status === "pending" &&
+        (task.status === "pending" || task.status === "failed") &&
         !state.completed.includes(task.id) &&
         task.attempts < config.maxAttempts,
     )
@@ -190,7 +190,12 @@ export async function runForHours(config: CrewConfig): Promise<RunHandle> {
           nextCycleInMs: pause,
           stats: handle.state.stats,
         });
-        await sleep(pause);
+        // Sleep in short slices so a polite SIGINT/SIGTERM stops the shift
+        // promptly instead of waiting out a full poll interval.
+        const pauseUntil = Date.now() + pause;
+        while (!stopRequested && Date.now() < pauseUntil) {
+          await sleep(Math.min(1_000, Math.max(0, pauseUntil - Date.now())));
+        }
       }
     }
   } finally {

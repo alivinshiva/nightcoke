@@ -17,12 +17,16 @@ export interface FixOutcome {
 }
 
 export function buildFixPrompt(task: DependencyTask, targetRelative: string): string {
+  const previous = task.error
+    ? [`A previous attempt failed: ${task.error.slice(0, 1_500)}.`, "Address that failure in this attempt."]
+    : [];
   return [
     `You are Fixer in NightCoke, an overnight dependency crew. Work only inside ${targetRelative}.`,
     `Update the dependency ${task.name} from ${task.current} to ${task.latest}.`,
     `Use npm (the folder has package-lock.json). Run "npm install ${task.name}@${task.latest} --save-exact --no-audit --no-fund" inside ${targetRelative}.`,
     `Keep the change minimal: update the manifest and lockfile, adapt source/tests only if the new version requires it.`,
     `Run "npm test" inside ${targetRelative} and fix any breakage you introduced.`,
+    ...previous,
     `Do not touch files outside ${targetRelative}. Do not commit, tag, push, or open a PR.`,
     `When done, reply with a short summary and the exact test command you ran.`,
   ].join("\n");
@@ -60,18 +64,19 @@ async function installDeps(
   command: "ci" | "install",
   logger: RunLogger,
   task: DependencyTask,
+  npmBin: string,
 ): Promise<ExecResult> {
   const args =
     command === "ci"
       ? ["ci", "--no-audit", "--no-fund"]
       : ["install", "--no-audit", "--no-fund"];
-  const result = await runProcess("npm", args, {
+  const result = await runProcess(npmBin, args, {
     cwd: targetPath,
     timeoutMs: 5 * 60_000,
   });
   await logger.event("fixer.install", {
     task: task.id,
-    command: `npm ${command}`,
+    command: `${npmBin} ${command}`,
     code: result.code,
     timedOut: result.timedOut,
     durationMs: result.durationMs,
@@ -115,7 +120,7 @@ export async function fixTask(
 
   const targetPath = join(worktree, targetRelative);
   if (!existsSync(join(targetPath, "node_modules"))) {
-    const install = await installDeps(targetPath, "ci", logger, task);
+    const install = await installDeps(targetPath, "ci", logger, task, config.npmBin);
     if (install.code !== 0) {
       return {
         ...base,
@@ -160,7 +165,7 @@ export async function fixTask(
 
   // Reconcile the manifest and lockfile through npm itself so a hand-edited
   // lockfile cannot slip through to verification.
-  const sync = await installDeps(targetPath, "install", logger, task);
+  const sync = await installDeps(targetPath, "install", logger, task, config.npmBin);
   if (sync.code !== 0) {
     return {
       ...base,
@@ -182,14 +187,16 @@ export async function fixTask(
   });
 
   const changed = await changedFiles(worktree);
+  const noChanges = changed.length === 0;
   return {
     ...base,
-    testsPassed: tests.code === 0 && !tests.timedOut,
+    testsPassed: tests.code === 0 && !tests.timedOut && !noChanges,
     testOutput,
     tirionOutput,
     changed,
-    error:
-      tests.code !== 0 || tests.timedOut
+    error: noChanges
+      ? "Tirion completed but made no changes"
+      : tests.code !== 0 || tests.timedOut
         ? `tests failed after Tirion: ${tail(testOutput)}`
         : undefined,
   };

@@ -54,8 +54,11 @@ export function parseNpmOutdated(raw: string): DependencyTask[] {
   return tasks.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
 }
 
-export async function detectOutdated(targetDir: string): Promise<DependencyTask[]> {
-  const result = await runProcess("npm", ["outdated", "--json", "--long"], {
+export async function detectOutdated(
+  targetDir: string,
+  npmBin = "npm",
+): Promise<DependencyTask[]> {
+  const result = await runProcess(npmBin, ["outdated", "--json", "--long"], {
     cwd: targetDir,
     timeoutMs: 120_000,
   });
@@ -63,10 +66,11 @@ export async function detectOutdated(targetDir: string): Promise<DependencyTask[
 }
 
 export function extractIdOrder(content: string): string[] {
-  const match = content.match(/\[[\s\S]*\]/);
-  if (!match) return [];
+  const start = content.indexOf("[");
+  const end = content.lastIndexOf("]");
+  if (start === -1 || end <= start) return [];
   try {
-    const parsed = JSON.parse(match[0]);
+    const parsed: unknown = JSON.parse(content.slice(start, end + 1));
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
   } catch {
     return [];
@@ -116,7 +120,7 @@ export async function scout(
   state: CrewState,
   logger: RunLogger,
 ): Promise<DependencyTask[]> {
-  const discovered = await detectOutdated(config.targetDir);
+  const discovered = await detectOutdated(config.targetDir, config.npmBin);
   const existing = new Map(state.tasks.map((task) => [task.id, task]));
   const fresh: DependencyTask[] = [];
   for (const task of discovered) {

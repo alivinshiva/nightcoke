@@ -89,11 +89,17 @@ describe("state", () => {
     a.status = "fixing";
     b.status = "verifying";
     c.status = "verified";
+    a.attempts = 1;
+    b.attempts = 2;
+    c.attempts = 1;
     state.tasks.push(a, b, c);
     expect(resetInFlight(state)).toBe(2);
     expect(a.status).toBe("pending");
     expect(b.status).toBe("pending");
     expect(c.status).toBe("verified");
+    expect(a.attempts).toBe(0);
+    expect(b.attempts).toBe(1);
+    expect(c.attempts).toBe(1);
   });
 
   it("tracks completion and recomputes stats", () => {

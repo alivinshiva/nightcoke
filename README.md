@@ -28,16 +28,16 @@ NightCoke is not a chatbot with a cron job. It is a small, durable crew:
 | Role | Runtime | Job |
 |---|---|---|
 | **Scout** | Omega (`runAgent`) | Reads `npm outdated`, ranks updates by risk, and writes a durable one-package-at-a-time queue. |
-| **Fixer** | Tirion (`tirion --prompt`) | Works in an isolated git worktree, updates the manifest/lockfile, adapts code, and runs the target test suite. |
+| **Fixer** | Tirion (`tirion --prompt`) | Works in an isolated git worktree, updates the manifest/lockfile, adapts code, and runs the target test suite. On a retry it receives the previous SonarQube/test failure from the task checkpoint. |
 | **Verifier** | Tests + SonarQube API | Re-runs tests, runs the Sonar scanner on the branch, polls the quality gate, and only then allows a commit. |
-| **Reporter** | Omega + deterministic renderer | Writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, honest timeline. |
+| **Reporter** | Omega (`runAgent`) + deterministic renderer | Writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, honest timeline, plus an Omega-written briefing (deterministic sections stay even if models are down). |
 
 Nothing is merged to `main` by the crew. A verified change becomes a local branch named `nightcoke/<package>@<version>` for a human to review and open as a PR.
 
 ## Why it qualifies
 
 - **Tirion does every code change.** The Fixer is a headless Tirion worker, not a shell script.
-- **Omega runs the team.** Scout and Reporter are Omega agents; roles hand off through typed state.
+- **Omega runs the team.** Scout ranks the queue and Reporter writes the morning briefing through Omega's `runAgent` with model fallback; roles hand off through typed state.
 - **SonarQube is a gate, not a badge.** A change is only committed after the quality gate passes. The default gate is never weakened.
 - **Durable by design.** State is written atomically after every step, with append-only JSONL evidence.
 - **Pull-the-plug safe.** Kill the process mid-task; the next start resets in-flight work to `pending`, skips verified work, and retries safely.
@@ -131,7 +131,8 @@ src/
   agents/          Scout, Fixer, Verifier, Reporter
   lib/             state, env, exec, git, sonar, models, logging
   orchestrator/    durable crew loop
-  index.ts         CLI (doctor, status, once, run, report, reset)
+  cli.ts           CLI commands (doctor, status, once, run, report, reset)
+  index.ts         process entrypoint
 tests/             unit tests for state, scout, verification, reporter, libs
 fixtures/demo-app/ small target app with intentionally outdated dependencies
 runs/              append-only evidence: state, events, session log, morning report
@@ -164,8 +165,16 @@ All configuration lives in `.env` (never committed). See `.env.example` for ever
 | `NIGHTCOKE_MAX_TASKS` | `6` | Tasks per cycle |
 | `NIGHTCOKE_MAX_ATTEMPTS` | `2` | Bounded retries per task |
 | `NIGHTCOKE_TIRION_ACCESS` | `auto` | Tirion headless access mode |
+| `NIGHTCOKE_TIRION_ALLOW_NETWORK` | `true` | Pass `--allow-network` so Fixer can install packages |
+| `NIGHTCOKE_TIRION_MAX_MODEL_REQUESTS` | `16` | Bounded model requests per Tirion run |
+| `NIGHTCOKE_TIRION_FALLBACK_PROVIDER` / `_MODEL` | `openrouter` / Nemotron Ultra free | Optional second Tirion provider if the primary fails |
+| `NIGHTCOKE_COVERAGE_COMMAND` | `pnpm test:coverage` | Coverage command run before the Sonar scan |
+| `NIGHTCOKE_NPM_BIN` | `npm` | Package manager binary used by Scout/Fixer |
+| `NIGHTCOKE_SONAR_POLL_MS` / `_TIMEOUT_SECONDS` | `5000` / `180` | Quality-gate polling |
 | `NIGHTCOKE_SONAR_REQUIRED` | `true` | Fail closed when SonarQube is unavailable |
 | `NIGHTCOKE_DRY_RUN` | `false` | Scout + report only |
+
+Set `SONAR_HOST_URL` to `https://sonarcloud.io` for SonarQube Cloud, or to `http://127.0.0.1:9000` when validating against a local SonarQube Community instance. The scanner and coverage config use the same API in both cases.
 
 ## Safety
 

@@ -16,6 +16,12 @@ function readBoolean(name: string, fallback: boolean): boolean {
   return value === "true" || value === "1" || value === "yes";
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charAt(end - 1) === "/") end -= 1;
+  return value.slice(0, end);
+}
+
 export function loadDotEnv(root = process.cwd()): void {
   const path = resolve(root, ".env");
   if (!existsSync(path)) return;
@@ -52,15 +58,18 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
     maxTasks: readNumber("NIGHTCOKE_MAX_TASKS", 6),
     maxAttempts: readNumber("NIGHTCOKE_MAX_ATTEMPTS", 2),
     testCommand: readEnv("NIGHTCOKE_TEST_COMMAND", "npm test"),
+    coverageCommand: readEnv("NIGHTCOKE_COVERAGE_COMMAND", "pnpm test:coverage"),
+    npmBin: readEnv("NIGHTCOKE_NPM_BIN", "npm"),
     dryRun: readBoolean("NIGHTCOKE_DRY_RUN", false),
     sonar: {
       token: readEnv("SONAR_TOKEN"),
-      hostUrl: readEnv("SONAR_HOST_URL", "https://sonarcloud.io").replace(/\/+$/, ""),
+      hostUrl: trimTrailingSlashes(readEnv("SONAR_HOST_URL", "https://sonarcloud.io")),
       projectKey: readEnv("SONAR_PROJECT_KEY", "nightcoke"),
       organization: readEnv("SONAR_ORGANIZATION"),
       branch: readEnv("SONAR_BRANCH"),
       required: readBoolean("NIGHTCOKE_SONAR_REQUIRED", true),
       timeoutSeconds: readNumber("NIGHTCOKE_SONAR_TIMEOUT_SECONDS", 180),
+      pollMs: readNumber("NIGHTCOKE_SONAR_POLL_MS", 5_000),
       scannerCommand: readEnv("NIGHTCOKE_SONAR_SCANNER", "npx --yes sonar-scanner"),
     },
     tirion: {

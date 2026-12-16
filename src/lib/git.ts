@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { runProcess, type ExecResult } from "./exec.js";
 
 export async function git(args: string[], cwd: string): Promise<ExecResult> {
@@ -17,21 +19,32 @@ export async function createWorktree(
 ): Promise<{ reused: boolean; result: ExecResult }> {
   await git(["worktree", "prune"], repoRoot);
   if (existsSync(worktreePath)) {
-    // A previous attempt may have left partial edits. Reset tracked files and
-    // remove untracked ones (ignored node_modules survive clean -fd).
-    const reset = await git(["reset", "--hard", "HEAD"], worktreePath);
-    const clean = reset.code === 0 ? await git(["clean", "-fd"], worktreePath) : reset;
-    if (reset.code === 0 && clean.code === 0) {
-      return { reused: true, result: clean };
+    // A real linked worktree has a .git file. Anything else at this path is
+    // stale and must be removed rather than mistaken for a checkout.
+    if (existsSync(join(worktreePath, ".git"))) {
+      // A previous attempt may have left partial edits. Reset tracked files
+      // and remove untracked ones (ignored node_modules survive clean -fd).
+      const reset = await git(["reset", "--hard", "HEAD"], worktreePath);
+      const clean = reset.code === 0 ? await git(["clean", "-fd"], worktreePath) : reset;
+      if (reset.code === 0 && clean.code === 0) {
+        return { reused: true, result: clean };
+      }
     }
     // Broken/stale worktree: remove it and rebuild below.
     await git(["worktree", "remove", "--force", worktreePath], repoRoot);
     await git(["worktree", "prune"], repoRoot);
+    await rm(worktreePath, { recursive: true, force: true });
   }
 
   const branchExists = (await git(["rev-parse", "--verify", branch], repoRoot)).code === 0;
+  if (branchExists) {
+    // A branch with this task id can exist from a previous run. Start every
+    // fresh attempt from the current main HEAD so stale commits never leak in.
+    const resetBranch = await git(["branch", "-f", branch, "HEAD"], repoRoot);
+    if (resetBranch.code !== 0) return { reused: false, result: resetBranch };
+  }
   const args = branchExists
-    ? ["worktree", "add", "--force", worktreePath, branch]
+    ? ["worktree", "add", worktreePath, branch]
     : ["worktree", "add", "-b", branch, worktreePath, "HEAD"];
   return { reused: false, result: await git(args, repoRoot) };
 }

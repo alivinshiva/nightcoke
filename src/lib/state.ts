@@ -62,6 +62,8 @@ export function resetInFlight(state: CrewState): number {
   for (const task of state.tasks) {
     if (task.status === "fixing" || task.status === "fixed" || task.status === "verifying") {
       task.status = "pending";
+      // An interrupted attempt should not consume the bounded retry budget.
+      task.attempts = Math.max(0, task.attempts - 1);
       task.updatedAt = nowIso();
       reset += 1;
     }

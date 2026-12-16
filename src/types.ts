@@ -64,6 +64,7 @@ export interface SonarConfig {
   branch: string;
   required: boolean;
   timeoutSeconds: number;
+  pollMs: number;
   scannerCommand: string;
 }
 
@@ -87,6 +88,8 @@ export interface CrewConfig {
   maxTasks: number;
   maxAttempts: number;
   testCommand: string;
+  coverageCommand: string;
+  npmBin: string;
   dryRun: boolean;
   sonar: SonarConfig;
   tirion: TirionConfig;

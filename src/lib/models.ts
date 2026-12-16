@@ -25,7 +25,7 @@ export async function runAgentWithFallback(
   spec: AgentSpec,
   input: string,
   models: string[],
-  logger?: RunLogger,
+  logger?: Pick<RunLogger, "event">,
 ): Promise<ModelRunResult> {
   const attempts: string[] = [];
   for (const model of models) {
