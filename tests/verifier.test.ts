@@ -112,6 +112,41 @@ describe("verifier", () => {
     }
   });
 
+  it("omits named-branch analysis for local Community Edition projects", async () => {
+    const root = await tempDir("nightcoke-verify-");
+    const logger = new RunLogger(join(root, "runs"), "run-v");
+    const argsPath = join(root, "scanner-args.json");
+    const server = await startGateServer(() => ({
+      status: 200,
+      body: { projectStatus: { status: "OK", conditions: [] } },
+    }));
+    try {
+      const scanner = await scannerScript(
+        root,
+        `require("node:fs").writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(process.argv.slice(2))); process.exit(0);`,
+      );
+      const config = configFor(root, {
+        sonar: {
+          ...BASE_SONAR,
+          token: "t",
+          hostUrl: server.url,
+          required: true,
+          branchAnalysis: false,
+          scannerCommand: scanner,
+        },
+      });
+      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
+      expect(result.qualityGatePassed).toBe(true);
+      const args = JSON.parse(await readFile(argsPath, "utf8")) as string[];
+      expect(args.some((arg) => arg.includes("sonar.branch.name"))).toBe(false);
+      expect(server.requests[0]?.url.searchParams.get("branch")).toBeNull();
+      const events = await readFile(join(root, "runs", "events.jsonl"), "utf8");
+      expect(events).toContain('"branch":null');
+    } finally {
+      await server.close();
+    }
+  });
+
   it("polls a PENDING gate until it settles OK", async () => {
     const root = await tempDir("nightcoke-verify-");
     const logger = new RunLogger(join(root, "runs"), "run-v");

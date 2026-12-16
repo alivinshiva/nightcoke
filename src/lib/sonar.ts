@@ -71,7 +71,7 @@ export async function getQualityGate(
 export async function runSonarScanner(
   worktreeRoot: string,
   config: SonarConfig,
-  branch: string,
+  branch?: string,
 ): Promise<ExecResult> {
   const command = branch
     ? `${config.scannerCommand} -Dsonar.branch.name=${JSON.stringify(branch)}`

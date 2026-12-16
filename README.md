@@ -176,6 +176,8 @@ All configuration lives in `.env` (never committed). See `.env.example` for ever
 
 Set `SONAR_HOST_URL` to `https://sonarcloud.io` for SonarQube Cloud, or to `http://127.0.0.1:9000` when validating against a local SonarQube Community instance. The scanner and coverage config use the same API in both cases.
 
+For a local Community Edition server, also set `NIGHTCOKE_SONAR_BRANCH_ANALYSIS=false` (Community cannot analyze named branches). Keep it `true` for SonarQube Cloud, where each task branch gets its own analysis and quality-gate check.
+
 ## Safety
 
 - `.env` is gitignored and chmod `600`; only `.env.example` is committed.

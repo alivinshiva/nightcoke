@@ -74,6 +74,7 @@ export const BASE_SONAR: SonarConfig = {
   projectKey: "nightcoke",
   organization: "test-org",
   branch: "",
+  branchAnalysis: true,
   required: false,
   timeoutSeconds: 1,
   pollMs: 5,

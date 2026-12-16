@@ -62,6 +62,7 @@ export interface SonarConfig {
   projectKey: string;
   organization: string;
   branch: string;
+  branchAnalysis: boolean;
   required: boolean;
   timeoutSeconds: number;
   pollMs: number;

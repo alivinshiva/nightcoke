@@ -67,6 +67,7 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
       projectKey: readEnv("SONAR_PROJECT_KEY", "nightcoke"),
       organization: readEnv("SONAR_ORGANIZATION"),
       branch: readEnv("SONAR_BRANCH"),
+      branchAnalysis: readBoolean("NIGHTCOKE_SONAR_BRANCH_ANALYSIS", true),
       required: readBoolean("NIGHTCOKE_SONAR_REQUIRED", true),
       timeoutSeconds: readNumber("NIGHTCOKE_SONAR_TIMEOUT_SECONDS", 180),
       pollMs: readNumber("NIGHTCOKE_SONAR_POLL_MS", 5_000),

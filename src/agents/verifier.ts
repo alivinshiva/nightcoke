@@ -11,7 +11,7 @@ import type { FixOutcome } from "./fixer.js";
 
 export async function waitForGate(
   config: CrewConfig,
-  branch: string,
+  branch: string | undefined,
   logger: RunLogger,
 ): Promise<QualityGateResult> {
   const deadline = Date.now() + config.sonar.timeoutSeconds * 1000;
@@ -126,12 +126,16 @@ export async function verifyTask(
     });
   }
 
-  const scan = await runSonarScanner(fix.worktree, config.sonar, fix.branch);
+  // SonarQube Community Edition cannot analyze named branches. Cloud (and
+  // Developer+) can, so branch analysis stays on unless explicitly disabled.
+  const branch = config.sonar.branchAnalysis ? fix.branch : undefined;
+  const scan = await runSonarScanner(fix.worktree, config.sonar, branch);
   await logger.event("verifier.scan", {
     task: task.id,
-    branch: fix.branch,
+    branch: branch ?? null,
     code: scan.code,
     timedOut: scan.timedOut,
+    output: tail(`${scan.stdout}\n${scan.stderr}`, 30),
   });
   if (scan.code !== 0 || scan.timedOut) {
     return evaluateVerification({
@@ -142,10 +146,10 @@ export async function verifyTask(
   }
 
   try {
-    const gate = await waitForGate(config, fix.branch, logger);
+    const gate = await waitForGate(config, branch, logger);
     await logger.event("verifier.gate", {
       task: task.id,
-      branch: fix.branch,
+      branch: branch ?? null,
       status: gate.status,
     });
     return evaluateVerification({

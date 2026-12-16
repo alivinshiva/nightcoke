@@ -82,6 +82,11 @@ if (mode === "noop") process.exit(0);
 const target = path.join(process.cwd(), "app");
 fs.mkdirSync(target, { recursive: true });
 fs.appendFileSync(path.join(target, "fixes.txt"), (fallback ? "fallback" : "primary") + "-fix\\n");
+if (mode === "commit") {
+  const { execFileSync } = require("node:child_process");
+  execFileSync("git", ["add", "-A"], { cwd: process.cwd() });
+  execFileSync("git", ["-c", "user.name=Fake Tirion", "-c", "user.email=fake@local", "commit", "-q", "-m", "agent commit"], { cwd: process.cwd() });
+}
 process.stdout.write("fixed\\n");
 process.exit(0);
 `;
@@ -351,6 +356,29 @@ describe("crew orchestrator integration", () => {
       expect(task?.error).toContain("Tirion exited 1");
       const log = await calls(project.log);
       expect(log.filter((entry) => entry.tool === "tirion")).toHaveLength(2);
+    });
+  });
+
+  it("rewinds commits Tirion made itself and commits only after verification", async () => {
+    const project = await setupProject();
+    const config = project.buildConfig();
+    await withEnv({ ...project.env, FAKE_TIRION_MODE: "commit" }, async () => {
+      const handle = await runOnce(config);
+      const task = handle.state.tasks[0];
+      expect(task?.status).toBe("verified");
+      const events = await readFile(join(project.root, "runs", "events.jsonl"), "utf8");
+      expect(events).toContain('"type":"fixer.rewound"');
+      const message = await runProcess("git", ["log", "-1", "--format=%s", "nightcoke/ms@2.1.3"], {
+        cwd: project.root,
+      });
+      expect(message.stdout).toContain("update ms to 2.1.3");
+      expect(message.stdout).not.toContain("agent commit");
+      const count = await runProcess(
+        "git",
+        ["rev-list", "--count", "main..nightcoke/ms@2.1.3"],
+        { cwd: project.root },
+      );
+      expect(count.stdout.trim()).toBe("1");
     });
   });
 

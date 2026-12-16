@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
-import { changedFiles, createWorktree } from "../lib/git.js";
+import { changedFiles, createWorktree, git } from "../lib/git.js";
 import { runProcess, runShell, tail, type ExecResult } from "../lib/exec.js";
 import type { RunLogger } from "../lib/log.js";
 import type { CrewConfig, DependencyTask } from "../types.js";
@@ -119,6 +119,7 @@ export async function fixTask(
   });
 
   const targetPath = join(worktree, targetRelative);
+  const baseHead = (await git(["rev-parse", "HEAD"], worktree)).stdout.trim();
   if (!existsSync(join(targetPath, "node_modules"))) {
     const install = await installDeps(targetPath, "ci", logger, task, config.npmBin);
     if (install.code !== 0) {
@@ -172,6 +173,27 @@ export async function fixTask(
       tirionOutput,
       error: `npm install failed after Tirion: ${tail(`${sync.stdout}\n${sync.stderr}`)}`,
     };
+  }
+
+  // Tirion occasionally commits despite instructions. Rewind any such commit
+  // so unverified work never lands on the branch, and the verified commit is
+  // always created by NightCoke after the gate passes.
+  const postTirionHead = (await git(["rev-parse", "HEAD"], worktree)).stdout.trim();
+  if (postTirionHead && postTirionHead !== baseHead) {
+    const rewind = await git(["reset", "--soft", baseHead], worktree);
+    await logger.event("fixer.rewound", {
+      task: task.id,
+      from: postTirionHead,
+      to: baseHead,
+      code: rewind.code,
+    });
+    if (rewind.code !== 0) {
+      return {
+        ...base,
+        tirionOutput,
+        error: `could not rewind unexpected Tirion commit: ${tail(rewind.stderr)}`,
+      };
+    }
   }
 
   const tests = await runShell(config.testCommand, {

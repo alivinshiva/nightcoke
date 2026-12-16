@@ -18,13 +18,15 @@ export async function createWorktree(
   worktreePath: string,
 ): Promise<{ reused: boolean; result: ExecResult }> {
   await git(["worktree", "prune"], repoRoot);
+  const repoHead = (await git(["rev-parse", "HEAD"], repoRoot)).stdout.trim();
   if (existsSync(worktreePath)) {
     // A real linked worktree has a .git file. Anything else at this path is
     // stale and must be removed rather than mistaken for a checkout.
     if (existsSync(join(worktreePath, ".git"))) {
-      // A previous attempt may have left partial edits. Reset tracked files
-      // and remove untracked ones (ignored node_modules survive clean -fd).
-      const reset = await git(["reset", "--hard", "HEAD"], worktreePath);
+      // A previous attempt may have left partial edits or commits. Reset the
+      // task branch and worktree to the current main HEAD, and remove
+      // untracked files (ignored node_modules survive clean -fd).
+      const reset = await git(["reset", "--hard", repoHead], worktreePath);
       const clean = reset.code === 0 ? await git(["clean", "-fd"], worktreePath) : reset;
       if (reset.code === 0 && clean.code === 0) {
         return { reused: true, result: clean };
@@ -40,12 +42,12 @@ export async function createWorktree(
   if (branchExists) {
     // A branch with this task id can exist from a previous run. Start every
     // fresh attempt from the current main HEAD so stale commits never leak in.
-    const resetBranch = await git(["branch", "-f", branch, "HEAD"], repoRoot);
+    const resetBranch = await git(["branch", "-f", branch, repoHead], repoRoot);
     if (resetBranch.code !== 0) return { reused: false, result: resetBranch };
   }
   const args = branchExists
     ? ["worktree", "add", worktreePath, branch]
-    : ["worktree", "add", "-b", branch, worktreePath, "HEAD"];
+    : ["worktree", "add", "-b", branch, worktreePath, repoHead];
   return { reused: false, result: await git(args, repoRoot) };
 }
 
