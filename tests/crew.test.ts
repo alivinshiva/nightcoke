@@ -109,7 +109,7 @@ async function setupProject(options: { gateStatus?: string; env?: Record<string,
   await gitInit(root);
   const app = join(root, "app");
   await mkdir(app, { recursive: true });
-  await writeFile(join(root, ".gitignore"), ".nightcoke/\nnode_modules/\n", "utf8");
+  await writeFile(join(root, ".gitignore"), ".nightcoke/\nnode_modules\n", "utf8");
   await writeFile(
     join(app, "package.json"),
     `${JSON.stringify(
@@ -212,6 +212,8 @@ describe("crew orchestrator integration", () => {
   it("runs Scout -> Fixer -> Verifier -> Reporter, commits branches, and skips verified work on rerun", async () => {
     const project = await setupProject();
     const config = project.buildConfig();
+    await mkdir(join(project.root, "node_modules"), { recursive: true });
+    await writeFile(join(project.root, "node_modules", "marker.txt"), "root deps\n", "utf8");
     await withEnv({ ...project.env, FAKE_OUTDATED: TWO_TASKS }, async () => {
       const first = await runOnce(config);
       expect(first.state.stats).toEqual({
@@ -238,6 +240,10 @@ describe("crew orchestrator integration", () => {
         cwd: project.root,
       });
       expect(commit.stdout).toContain("update debug to 4.4.3");
+      const tree = await runProcess("git", ["ls-tree", "-r", "--name-only", "nightcoke/debug@4.4.3"], {
+        cwd: project.root,
+      });
+      expect(tree.stdout).not.toContain("node_modules");
 
       const report = await readFile(join(project.root, "runs", "morning-report.md"), "utf8");
       expect(report).toContain("**Verified:** 2");
