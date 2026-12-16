@@ -70,8 +70,11 @@ export interface SonarConfig {
 export interface TirionConfig {
   bin: string;
   access: string;
+  allowNetwork: boolean;
   timeoutMs: number;
   maxModelRequests: number;
+  fallbackProvider: string;
+  fallbackModel: string;
 }
 
 export interface CrewConfig {

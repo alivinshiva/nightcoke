@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig, parseModels } from "../src/lib/env";
 import { runProcess, tail } from "../src/lib/exec";
 import { RunLogger, redact } from "../src/lib/log";
-import { buildFixPrompt } from "../src/agents/fixer";
+import { buildFixPrompt, buildTirionArgs } from "../src/agents/fixer";
 import { createTask } from "../src/lib/state";
 
 const temporary: string[] = [];
@@ -27,6 +27,7 @@ describe("env", () => {
     expect(config.models.length).toBeGreaterThan(0);
     expect(config.sonar.required).toBe(true);
     expect(config.tirion.access).toBe("auto");
+    expect(config.tirion.allowNetwork).toBe(true);
     expect(config.targetDir).toContain("fixtures/demo-app");
   });
 });
@@ -84,5 +85,15 @@ describe("fixer prompt", () => {
     expect(prompt).toContain("2.1.2");
     expect(prompt).toContain("fixtures/demo-app");
     expect(prompt).toContain("Do not commit");
+  });
+
+  it("enables unattended network access and offers a provider fallback", () => {
+    const cfg = loadConfig({ root: "/tmp/nightcoke" });
+    const primary = buildTirionArgs("fix it", cfg, false);
+    expect(primary).toContain("--allow-network");
+    expect(primary).not.toContain("--build-provider-profile");
+    const fallback = buildTirionArgs("fix it", cfg, true);
+    expect(fallback).toContain("--build-provider-profile");
+    expect(fallback).toContain(cfg.tirion.fallbackModel);
   });
 });

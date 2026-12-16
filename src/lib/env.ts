@@ -66,8 +66,14 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
     tirion: {
       bin: readEnv("TIRION_BIN", "tirion"),
       access: readEnv("NIGHTCOKE_TIRION_ACCESS", "auto"),
+      allowNetwork: readBoolean("NIGHTCOKE_TIRION_ALLOW_NETWORK", true),
       timeoutMs: readNumber("NIGHTCOKE_TIRION_TIMEOUT_MS", 900_000),
-      maxModelRequests: readNumber("NIGHTCOKE_TIRION_MAX_MODEL_REQUESTS", 24),
+      maxModelRequests: readNumber("NIGHTCOKE_TIRION_MAX_MODEL_REQUESTS", 16),
+      fallbackProvider: readEnv("NIGHTCOKE_TIRION_FALLBACK_PROVIDER", "openrouter"),
+      fallbackModel: readEnv(
+        "NIGHTCOKE_TIRION_FALLBACK_MODEL",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+      ),
     },
   };
 

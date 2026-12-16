@@ -17,15 +17,21 @@ export async function createWorktree(
 ): Promise<{ reused: boolean; result: ExecResult }> {
   await git(["worktree", "prune"], repoRoot);
   if (existsSync(worktreePath)) {
-    return {
-      reused: true,
-      result: { code: 0, stdout: "", stderr: "", timedOut: false, durationMs: 0 },
-    };
+    // A previous attempt may have left partial edits. Reset tracked files and
+    // remove untracked ones (ignored node_modules survive clean -fd).
+    const reset = await git(["reset", "--hard", "HEAD"], worktreePath);
+    const clean = reset.code === 0 ? await git(["clean", "-fd"], worktreePath) : reset;
+    if (reset.code === 0 && clean.code === 0) {
+      return { reused: true, result: clean };
+    }
+    // Broken/stale worktree: remove it and rebuild below.
+    await git(["worktree", "remove", "--force", worktreePath], repoRoot);
+    await git(["worktree", "prune"], repoRoot);
   }
 
   const branchExists = (await git(["rev-parse", "--verify", branch], repoRoot)).code === 0;
   const args = branchExists
-    ? ["worktree", "add", worktreePath, branch]
+    ? ["worktree", "add", "--force", worktreePath, branch]
     : ["worktree", "add", "-b", branch, worktreePath, "HEAD"];
   return { reused: false, result: await git(args, repoRoot) };
 }
