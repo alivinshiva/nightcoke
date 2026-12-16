@@ -1,0 +1,7 @@
+[2026-12-16T19:58:35.827Z] Run ready: 0 known task(s), 0 completed.
+[2026-12-16T19:58:53.839Z] Cycle 1: discovered 6 update(s), queued 6 new task(s).
+[2026-12-16T19:58:53.839Z] Dry run: skipping Fixer and Verifier.
+[2026-12-16T19:59:20.294Z] Run ready: 6 known task(s), 0 completed.
+[2026-12-16T19:59:26.438Z] Cycle 2: discovered 0 update(s), queued 0 new task(s).
+[2026-12-16T19:59:26.439Z] Fixer starting dotenv 16.0.3 -> 18.0.10 (attempt 1).
+[2026-12-16T19:59:26.449Z] Fixer failed dotenv: git worktree failed: fatal: invalid reference: HEAD

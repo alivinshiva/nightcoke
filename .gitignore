@@ -1,0 +1,25 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build / test output
+dist/
+coverage/
+*.tsbuildinfo
+
+# night-shift worktrees and runtime scratch
+.nightcoke/
+.omega/
+runs/*.tmp
+runs/*.lock
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

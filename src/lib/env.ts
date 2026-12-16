@@ -1,0 +1,80 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import type { CrewConfig } from "../types.js";
+
+function readEnv(name: string, fallback = ""): string {
+  return process.env[name]?.trim() || fallback;
+}
+
+function readNumber(name: string, fallback: number): number {
+  const value = Number(readEnv(name, String(fallback)));
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function readBoolean(name: string, fallback: boolean): boolean {
+  const value = readEnv(name, String(fallback)).toLowerCase();
+  return value === "true" || value === "1" || value === "yes";
+}
+
+export function loadDotEnv(root = process.cwd()): void {
+  const path = resolve(root, ".env");
+  if (!existsSync(path)) return;
+  try {
+    process.loadEnvFile(path);
+  } catch {
+    // A malformed .env should not crash the crew; the doctor command reports it.
+  }
+}
+
+export function parseModels(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((model) => model.trim())
+    .filter(Boolean);
+}
+
+export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
+  const root = resolve(overrides.root ?? readEnv("NIGHTCOKE_ROOT", process.cwd()));
+  loadDotEnv(root);
+
+  const config: CrewConfig = {
+    root,
+    targetDir: resolve(root, readEnv("NIGHTCOKE_TARGET", "fixtures/demo-app")),
+    runsDir: resolve(root, readEnv("NIGHTCOKE_RUNS_DIR", "runs")),
+    models: parseModels(
+      readEnv(
+        "NIGHTCOKE_MODELS",
+        "zai:glm-4.5-flash,groq:openai/gpt-oss-120b,openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+      ),
+    ),
+    hours: readNumber("NIGHTCOKE_HOURS", 6),
+    pollSeconds: readNumber("NIGHTCOKE_POLL_SECONDS", 300),
+    maxTasks: readNumber("NIGHTCOKE_MAX_TASKS", 6),
+    maxAttempts: readNumber("NIGHTCOKE_MAX_ATTEMPTS", 2),
+    testCommand: readEnv("NIGHTCOKE_TEST_COMMAND", "npm test"),
+    dryRun: readBoolean("NIGHTCOKE_DRY_RUN", false),
+    sonar: {
+      token: readEnv("SONAR_TOKEN"),
+      hostUrl: readEnv("SONAR_HOST_URL", "https://sonarcloud.io").replace(/\/+$/, ""),
+      projectKey: readEnv("SONAR_PROJECT_KEY", "nightcoke"),
+      organization: readEnv("SONAR_ORGANIZATION"),
+      branch: readEnv("SONAR_BRANCH"),
+      required: readBoolean("NIGHTCOKE_SONAR_REQUIRED", true),
+      timeoutSeconds: readNumber("NIGHTCOKE_SONAR_TIMEOUT_SECONDS", 180),
+      scannerCommand: readEnv("NIGHTCOKE_SONAR_SCANNER", "npx --yes sonar-scanner"),
+    },
+    tirion: {
+      bin: readEnv("TIRION_BIN", "tirion"),
+      access: readEnv("NIGHTCOKE_TIRION_ACCESS", "auto"),
+      timeoutMs: readNumber("NIGHTCOKE_TIRION_TIMEOUT_MS", 900_000),
+      maxModelRequests: readNumber("NIGHTCOKE_TIRION_MAX_MODEL_REQUESTS", 24),
+    },
+  };
+
+  return {
+    ...config,
+    ...overrides,
+    sonar: { ...config.sonar, ...(overrides.sonar ?? {}) },
+    tirion: { ...config.tirion, ...(overrides.tirion ?? {}) },
+  };
+}

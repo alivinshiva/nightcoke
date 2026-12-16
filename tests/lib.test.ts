@@ -1,0 +1,88 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig, parseModels } from "../src/lib/env";
+import { runProcess, tail } from "../src/lib/exec";
+import { RunLogger, redact } from "../src/lib/log";
+import { buildFixPrompt } from "../src/agents/fixer";
+import { createTask } from "../src/lib/state";
+
+const temporary: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporary.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe("env", () => {
+  it("parses comma-separated model chains", () => {
+    expect(parseModels(" zai:glm-4.5-flash, groq:openai/gpt-oss-120b ,")).toEqual([
+      "zai:glm-4.5-flash",
+      "groq:openai/gpt-oss-120b",
+    ]);
+  });
+
+  it("builds a config with safe defaults", () => {
+    const config = loadConfig({ root: "/tmp/nightcoke" });
+    expect(config.models.length).toBeGreaterThan(0);
+    expect(config.sonar.required).toBe(true);
+    expect(config.tirion.access).toBe("auto");
+    expect(config.targetDir).toContain("fixtures/demo-app");
+  });
+});
+
+describe("exec", () => {
+  it("captures stdout and exit codes", async () => {
+    const result = await runProcess("node", ["-e", "console.log('nightcoke')"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe("nightcoke");
+  });
+
+  it("tails a log without trailing newline noise", () => {
+    expect(tail("a\nb\nc\n", 2)).toBe("b\nc");
+  });
+});
+
+describe("logger", () => {
+  it("redacts secret-like keys recursively", () => {
+    expect(
+      redact({ apiKey: "secret", nested: { token: "abc", value: 2 }, list: [{ password: "x" }] }),
+    ).toEqual({
+      apiKey: "[redacted]",
+      nested: { token: "[redacted]", value: 2 },
+      list: [{ password: "[redacted]" }],
+    });
+  });
+
+  it("writes JSONL events and a human log", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nightcoke-log-"));
+    temporary.push(dir);
+    const logger = new RunLogger(dir, "run-test");
+    await logger.step("hello", { apiKey: "should-not-leak" });
+    const events = await readFile(join(dir, "events.jsonl"), "utf8");
+    const session = await readFile(join(dir, "session.log"), "utf8");
+    expect(events).toContain('"type":"step"');
+    expect(events).toContain("[redacted]");
+    expect(events).not.toContain("should-not-leak");
+    expect(session).toContain("hello");
+  });
+});
+
+describe("fixer prompt", () => {
+  it("names the package, target, and safety rules", () => {
+    const task = createTask({
+      name: "ms",
+      current: "2.1.2",
+      wanted: "2.1.3",
+      latest: "2.1.3",
+      dependencyType: "dependencies",
+      priority: 3,
+      reason: "outdated",
+    });
+    const prompt = buildFixPrompt(task, "fixtures/demo-app");
+    expect(prompt).toContain("ms");
+    expect(prompt).toContain("2.1.2");
+    expect(prompt).toContain("fixtures/demo-app");
+    expect(prompt).toContain("Do not commit");
+  });
+});

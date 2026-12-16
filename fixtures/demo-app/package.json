@@ -1,0 +1,18 @@
+{
+  "name": "nightcoke-demo-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Small target app the NightCoke crew updates overnight.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "debug": "4.3.4",
+    "dotenv": "16.0.3",
+    "minimist": "1.2.6",
+    "ms": "2.1.2",
+    "picocolors": "1.0.0",
+    "semver": "7.5.4"
+  }
+}
