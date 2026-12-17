@@ -71,7 +71,7 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
       required: readBoolean("NIGHTCOKE_SONAR_REQUIRED", true),
       timeoutSeconds: readNumber("NIGHTCOKE_SONAR_TIMEOUT_SECONDS", 180),
       pollMs: readNumber("NIGHTCOKE_SONAR_POLL_MS", 5_000),
-      scannerCommand: readEnv("NIGHTCOKE_SONAR_SCANNER", "npx --yes sonar-scanner"),
+      scannerCommand: readEnv("NIGHTCOKE_SONAR_SCANNER", "npx --yes @sonar/scan"),
     },
     tirion: {
       bin: readEnv("TIRION_BIN", "tirion"),

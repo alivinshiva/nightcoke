@@ -19,7 +19,7 @@
     "night-shift": "tsx src/index.ts run",
     "report": "tsx src/index.ts report",
     "reset": "tsx src/index.ts reset",
-    "sonar": "sonar-scanner"
+    "sonar": "npx --yes @sonar/scan"
   },
   "dependencies": {
     "@future-agi/omega-core": "1.4.0"

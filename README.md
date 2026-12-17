@@ -94,7 +94,7 @@ systemd-inhibit --what=idle:sleep --why="NightCoke night shift" pnpm night-shift
 ```dotenv
 SONAR_TOKEN=...
 SONAR_HOST_URL=https://sonarcloud.io
-SONAR_PROJECT_KEY=nightcoke
+SONAR_PROJECT_KEY=your-sonar-project-key
 SONAR_ORGANIZATION=your-sonar-org
 ```
 
@@ -176,7 +176,7 @@ All configuration lives in `.env` (never committed). See `.env.example` for ever
 
 Set `SONAR_HOST_URL` to `https://sonarcloud.io` for SonarQube Cloud, or to `http://127.0.0.1:9000` when validating against a local SonarQube Community instance. The scanner and coverage config use the same API in both cases.
 
-For a local Community Edition server, also set `NIGHTCOKE_SONAR_BRANCH_ANALYSIS=false` (Community cannot analyze named branches). Keep it `true` for SonarQube Cloud, where each task branch gets its own analysis and quality-gate check.
+Set `NIGHTCOKE_SONAR_BRANCH_ANALYSIS=false` when only the main-branch gate is available. That includes self-hosted SonarQube Community Edition and the SonarCloud Free plan, which does not expose non-main branch quality-gate data. Keep it `true` on SonarCloud paid plans or SonarQube Developer+, where each task branch gets its own analysis and quality-gate check.
 
 ## Safety
 
