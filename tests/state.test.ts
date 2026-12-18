@@ -3,11 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  createRepairTask,
   createState,
   createTask,
   loadState,
   markCompleted,
+  markNeedsAttention,
+  normalizeState,
   recomputeStats,
+  requeueTask,
   resetInFlight,
   saveState,
   statePath,
@@ -121,5 +125,87 @@ describe("state", () => {
     recomputeStats(state);
     expect(state.completed).toEqual([task.id]);
     expect(state.stats).toEqual({ discovered: 1, verified: 1, failed: 0, blocked: 0, cycles: 4 });
+  });
+
+  it("keeps recorded candidates resumable and requeues handoffs with history", () => {
+    const state = createState("/tmp/target");
+    const task = createRepairTask({
+      checkCommand: "npm test",
+      baseSha: "abcdef1234567",
+      repair: {
+        checkCommand: "npm test",
+        baseSha: "abcdef1234567",
+        exitCode: 1,
+        timedOut: false,
+        excerpt: "failed",
+        summary: "failed",
+        failedStep: "acceptance check",
+        suggestedNextStep: "fix",
+        confirmedAt: new Date().toISOString(),
+      },
+    });
+    task.status = "fixing";
+    task.attempts = 1;
+    task.candidate = {
+      baseSha: "abcdef1234567",
+      candidateSha: "1234567abcdef",
+      candidateRef: "nightcoke-candidates/repair-a1",
+      files: ["app/index.js"],
+      createdAt: new Date().toISOString(),
+    };
+    state.tasks.push(task);
+    expect(resetInFlight(state)).toBe(0);
+    expect(task.status).toBe("verifying");
+    expect(task.attempts).toBe(1);
+
+    const handoff = {
+      reason: "tests failed",
+      failedStep: "tests",
+      nextAction: "requeue",
+      createdAt: new Date().toISOString(),
+    };
+    markNeedsAttention(task, handoff);
+    recomputeStats(state);
+    expect(state.stats.blocked).toBe(1);
+    expect(task.status).toBe("needs_attention");
+    expect(task.error).toBe("tests failed");
+    expect(requeueTask(task)).toBe(true);
+    expect(task.status).toBe("pending");
+    expect(task.attempts).toBe(0);
+    expect(task.handoff).toBeUndefined();
+    expect(task.error).toBeUndefined();
+    expect(task.handoffHistory).toEqual([handoff]);
+    expect(requeueTask(task)).toBe(false);
+    recomputeStats(state);
+    expect(state.stats.blocked).toBe(0);
+  });
+
+  it("normalizes legacy state without kind, counts, or cycle fields", () => {
+    const raw = {
+      runId: "legacy",
+      startedAt: "2026-12-17T00:00:00.000Z",
+      targetDir: "/tmp/target",
+      tasks: [
+        {
+          id: "ms@2.1.3",
+          name: "ms",
+          current: "2.1.2",
+          wanted: "2.1.3",
+          latest: "2.1.3",
+          dependencyType: "dependencies",
+          priority: 3,
+          status: "verified",
+          reason: "outdated",
+          createdAt: "2026-12-17T00:00:00.000Z",
+        },
+      ],
+    };
+    const state = normalizeState(raw as never);
+    expect(state.schemaVersion).toBe(1);
+    expect(state.tasks[0]?.kind).toBe("dependency");
+    expect(state.tasks[0]?.attempts).toBe(0);
+    expect(state.tasks[0]?.updatedAt).toBe("2026-12-17T00:00:00.000Z");
+    expect(state.stats.discovered).toBe(1);
+    expect(state.cycle).toBe(0);
   });
 });

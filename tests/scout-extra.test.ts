@@ -53,7 +53,7 @@ describe("scout detection with a custom npm binary", () => {
     await expect(detectOutdated(dir, quiet)).resolves.toEqual([]);
 
     const broken = await fakeNpm("nightcoke-npm-", "process.stdout.write('not json');");
-    await expect(detectOutdated(dir, broken)).resolves.toEqual([]);
+    await expect(detectOutdated(dir, broken)).rejects.toThrow(/without valid package JSON/);
   });
 });
 

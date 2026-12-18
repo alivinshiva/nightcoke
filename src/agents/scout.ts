@@ -1,5 +1,5 @@
-import { runProcess } from "../lib/exec.js";
-import type { RunLogger } from "../lib/log.js";
+import { runProcess, tail, type ExecResult } from "../lib/exec.js";
+import { RunLogger, redactText } from "../lib/log.js";
 import { runAgentWithFallback } from "../lib/models.js";
 import { createTask } from "../lib/state.js";
 import { nowIso } from "../lib/time.js";
@@ -54,15 +54,94 @@ export function parseNpmOutdated(raw: string): DependencyTask[] {
   return tasks.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
 }
 
+export class ScoutCheckError extends Error {
+  readonly code: number;
+  readonly timedOut: boolean;
+  readonly excerpt: string;
+  readonly command: string;
+
+  constructor(
+    message: string,
+    details: { command: string; code: number; timedOut: boolean; excerpt: string },
+  ) {
+    super(message);
+    this.name = "ScoutCheckError";
+    this.command = details.command;
+    this.code = details.code;
+    this.timedOut = details.timedOut;
+    this.excerpt = details.excerpt;
+  }
+}
+
+function excerptOf(result: ExecResult): string {
+  return redactText(tail(`${result.stdout}\n${result.stderr}`, 20), [result.stderr]).slice(0, 1_500);
+}
+
+/**
+ * npm exits 1 when outdated packages exist, and prints valid JSON on stdout.
+ * Any other failure (registry/setup errors, malformed output) must surface as a
+ * Scout failure instead of silently looking like "zero updates".
+ */
+export function parseNpmOutdatedResult(
+  result: ExecResult,
+  command = "npm outdated --json --long",
+): DependencyTask[] {
+  const raw = result.stdout.trim();
+  const excerpt = excerptOf(result);
+  if (result.timedOut) {
+    throw new ScoutCheckError(`${command} timed out after ${result.durationMs}ms`, {
+      command,
+      code: result.code,
+      timedOut: true,
+      excerpt,
+    });
+  }
+  if (result.code === 127) {
+    throw new ScoutCheckError(`${command} could not be started: ${excerpt || "command not found"}`, {
+      command,
+      code: result.code,
+      timedOut: false,
+      excerpt,
+    });
+  }
+  if (raw) {
+    let parsed: unknown;
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(raw);
+      parsedOk = Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+    } catch {
+      parsedOk = false;
+    }
+    if (parsedOk && (result.code === 0 || result.code === 1)) {
+      return parseNpmOutdated(raw);
+    }
+  } else if (result.code === 0) {
+    return [];
+  }
+  const detail = excerpt || (raw ? raw.slice(0, 500) : "no output");
+  const reason = raw ? "without valid package JSON" : "without output";
+  throw new ScoutCheckError(
+    `${command} exited ${result.code} ${reason}${detail ? `: ${detail}` : ""}`,
+    {
+      command,
+      code: result.code,
+      timedOut: false,
+      excerpt,
+    },
+  );
+}
+
 export async function detectOutdated(
   targetDir: string,
   npmBin = "npm",
 ): Promise<DependencyTask[]> {
+  const command = `${npmBin} outdated --json --long`;
   const result = await runProcess(npmBin, ["outdated", "--json", "--long"], {
     cwd: targetDir,
     timeoutMs: 120_000,
   });
-  return parseNpmOutdated(result.stdout);
+  return parseNpmOutdatedResult(result, command);
 }
 
 export function extractIdOrder(content: string): string[] {
@@ -120,7 +199,20 @@ export async function scout(
   state: CrewState,
   logger: RunLogger,
 ): Promise<DependencyTask[]> {
-  const discovered = await detectOutdated(config.targetDir, config.npmBin);
+  let discovered: DependencyTask[];
+  try {
+    discovered = await detectOutdated(config.targetDir, config.npmBin);
+  } catch (error) {
+    await logger.event("scout.failed", {
+      error: error instanceof Error ? error.message : String(error),
+      code: error instanceof ScoutCheckError ? error.code : null,
+      excerpt: error instanceof ScoutCheckError ? error.excerpt : null,
+    });
+    await logger.line(
+      `Scout failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    throw error;
+  }
   const existing = new Map(state.tasks.map((task) => [task.id, task]));
   const fresh: DependencyTask[] = [];
   for (const task of discovered) {

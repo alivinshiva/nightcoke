@@ -7,12 +7,28 @@ import { verifyTask, waitForGate } from "../src/agents/verifier";
 import { RunLogger } from "../src/lib/log";
 import { getQualityGate } from "../src/lib/sonar";
 import { createTask } from "../src/lib/state";
-import { BASE_SONAR, cleanupDirs, configFor, startGateServer, tempDir } from "./helpers";
+import type { CandidateRecord, CrewConfig, DependencyTask } from "../src/types";
+import {
+  BASE_SONAR,
+  cleanupDirs,
+  configFor,
+  gitCommitAll,
+  gitInit,
+  startGateServer,
+  startSonarServer,
+  tempDir,
+  writeScannerWithReport,
+  type GateServer,
+} from "./helpers";
 
-afterEach(cleanupDirs);
+const servers: GateServer[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => server.close()));
+  await cleanupDirs();
+});
 
-function makeTask() {
-  return createTask({
+function makeTask(kind: "dependency" | "repair" = "dependency"): DependencyTask {
+  const task = createTask({
     name: "ms",
     current: "2.1.2",
     wanted: "2.1.3",
@@ -21,149 +37,319 @@ function makeTask() {
     priority: 3,
     reason: "outdated",
   });
+  task.kind = kind;
+  return task;
 }
 
-async function makeFix(worktree: string, testsPassed = true): Promise<FixOutcome> {
+async function setupCandidate(worktree?: string) {
+  const root = worktree ?? (await tempDir("nightcoke-verify-"));
+  await gitInit(root);
+  await writeFile(join(root, ".gitignore"), ".scannerwork/\nnode_modules\nruns/\n", "utf8");
+  await mkdir(join(root, "app"), { recursive: true });
+  await writeFile(join(root, "app", "index.js"), "export const value = 1;\n", "utf8");
+  await gitCommitAll(root, "base");
+  await writeFile(join(root, "app", "index.js"), "export const value = 2;\n", "utf8");
+  await gitCommitAll(root, "candidate");
+  const { runProcess } = await import("../src/lib/exec");
+  const baseSha = (await runProcess("git", ["rev-parse", "HEAD~1"], { cwd: root })).stdout.trim();
+  const candidateSha = (await runProcess("git", ["rev-parse", "HEAD"], { cwd: root })).stdout.trim();
+  const candidate: CandidateRecord = {
+    baseSha,
+    candidateSha,
+    candidateRef: "nightcoke-candidates/ms@2.1.3-a1",
+    files: ["app/index.js"],
+    createdAt: new Date().toISOString(),
+  };
+  return { root, worktree: root, candidate, baseSha, candidateSha };
+}
+
+async function makeFix(
+  worktree: string,
+  candidate: CandidateRecord,
+  options: { testsPassed?: boolean; task?: DependencyTask } = {},
+): Promise<FixOutcome> {
+  const task = options.task ?? makeTask();
   return {
-    task: makeTask(),
+    task,
     worktree,
-    branch: "nightcoke/ms@2.1.3",
-    testsPassed,
+    branch: `nightcoke/${task.id}`,
+    candidateBranch: candidate.candidateRef,
+    candidate,
+    checks: [
+      { label: "tests", command: "npm test", code: options.testsPassed === false ? 1 : 0, timedOut: false, excerpt: "ok" },
+    ],
+    testsPassed: options.testsPassed ?? true,
     testOutput: "",
     tirionOutput: "",
-    changed: ["M app/package.json"],
+    changed: candidate.files,
   };
 }
 
-async function scannerScript(root: string, body: string): Promise<string> {
-  const path = join(root, "scanner.cjs");
-  await writeFile(path, body, "utf8");
-  return `${process.execPath} ${path}`;
+function withSonar(root: string, server: GateServer, extra: Partial<CrewConfig["sonar"]> = {}): CrewConfig {
+  return configFor(root, {
+    coverageCommand: "true",
+    sonar: {
+      ...BASE_SONAR,
+      token: "t",
+      hostUrl: server.url,
+      projectKey: "nightcoke",
+      required: true,
+      timeoutSeconds: 0.5,
+      pollMs: 5,
+      ...extra,
+    },
+  });
 }
 
 describe("verifier", () => {
   it("blocks immediately when tests failed", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const config = configFor(root, { sonar: { ...BASE_SONAR, token: "t" } });
-    const result = await verifyTask(makeTask(), await makeFix(root, false), config, logger);
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const config = configFor(setup.root, { sonar: { ...BASE_SONAR, token: "t" } });
+    const result = await verifyTask(
+      makeTask(),
+      await makeFix(setup.worktree, setup.candidate, { testsPassed: false }),
+      config,
+      logger,
+    );
     expect(result.testsPassed).toBe(false);
     expect(result.issues).toContain("test suite failed");
   });
 
   it("fails closed when a token is required but missing", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const config = configFor(root, { sonar: { ...BASE_SONAR, token: "", required: true } });
-    const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const config = configFor(setup.root, { sonar: { ...BASE_SONAR, token: "", required: true } });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
     expect(result.qualityGatePassed).toBe(false);
     expect(result.issues.join(" ")).toContain("SONAR_TOKEN is not configured");
   });
 
   it("skips the gate only when it is explicitly optional", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const config = configFor(root, { sonar: { ...BASE_SONAR, token: "", required: false } });
-    const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const config = configFor(setup.root, { sonar: { ...BASE_SONAR, token: "", required: false } });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
     expect(result.qualityGatePassed).toBe(true);
     expect(result.qualityGateStatus).toBe("SKIPPED");
   });
 
   it("blocks when the scanner exits non-zero", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const scanner = await scannerScript(root, "process.exit(2);");
-    const config = configFor(root, {
-      sonar: { ...BASE_SONAR, token: "t", required: true, scannerCommand: scanner },
-    });
-    const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { exitCode: 2 });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
     expect(result.qualityGatePassed).toBe(false);
     expect(result.qualityGateStatus).toBe("ERROR: sonar-scanner exited 2");
+    expect(server.requests.some((req) => req.url.pathname === "/api/qualitygates/project_status")).toBe(false);
   });
 
-  it("passes when the scanner runs and the quality gate is OK", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: {
-        projectStatus: {
-          status: "OK",
-          conditions: [{ metricKey: "new_coverage", status: "OK", actualValue: "90", errorThreshold: "80" }],
-        },
-      },
-    }));
-    try {
-      const scanner = await scannerScript(root, "process.exit(0);");
-      const config = configFor(root, {
-        sonar: {
-          ...BASE_SONAR,
-          token: "t",
-          hostUrl: server.url,
-          required: true,
-          scannerCommand: scanner,
-        },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
-      expect(result).toMatchObject({ testsPassed: true, qualityGatePassed: true, qualityGateStatus: "OK" });
-      expect(server.requests[0]?.url.searchParams.get("branch")).toBe("nightcoke/ms@2.1.3");
-    } finally {
-      await server.close();
-    }
+  it("passes only with a fresh analysis id tied to the candidate commit", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer({ projectKey: "nightcoke", analysisId: "analysis-fresh" });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { ceTaskId: "ce-fresh" });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result).toMatchObject({
+      testsPassed: true,
+      qualityGatePassed: true,
+      qualityGateStatus: "OK",
+      candidateSha: setup.candidateSha,
+      analysisId: "analysis-fresh",
+      projectKey: "nightcoke",
+    });
+    const ceRequest = server.requests.find((req) => req.url.pathname === "/api/ce/task");
+    expect(ceRequest?.url.searchParams.get("id")).toBe("ce-fresh");
+    const gateRequests = server.requests.filter(
+      (req) => req.url.pathname === "/api/qualitygates/project_status",
+    );
+    expect(gateRequests).toHaveLength(1);
+    expect(gateRequests[0]?.url.searchParams.get("analysisId")).toBe("analysis-fresh");
+    expect(gateRequests[0]?.url.searchParams.get("projectKey")).toBeNull();
+    expect(gateRequests[0]?.url.searchParams.get("branch")).toBeNull();
+    const events = await readFile(join(setup.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain('"analysisId":"analysis-fresh"');
+    expect(events).toContain(`"candidateSha":"${setup.candidateSha}"`);
   });
 
-  it("omits named-branch analysis for local Community Edition projects", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const argsPath = join(root, "scanner-args.json");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: { projectStatus: { status: "OK", conditions: [] } },
-    }));
-    try {
-      const scanner = await scannerScript(
-        root,
-        `require("node:fs").writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(process.argv.slice(2))); process.exit(0);`,
-      );
-      const config = configFor(root, {
-        sonar: {
-          ...BASE_SONAR,
-          token: "t",
-          hostUrl: server.url,
-          required: true,
-          branchAnalysis: false,
-          scannerCommand: scanner,
-        },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
-      expect(result.qualityGatePassed).toBe(true);
-      const args = JSON.parse(await readFile(argsPath, "utf8")) as string[];
-      expect(args.some((arg) => arg.includes("sonar.branch.name"))).toBe(false);
-      expect(server.requests[0]?.url.searchParams.get("branch")).toBeNull();
-      const events = await readFile(join(root, "runs", "events.jsonl"), "utf8");
-      expect(events).toContain('"branch":null');
-    } finally {
-      await server.close();
-    }
+  it("polls a pending compute-engine task until it has an analysis id", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer({
+      projectKey: "nightcoke",
+      analysisId: "analysis-after-poll",
+      ceStatuses: ["PENDING", "IN_PROGRESS", "SUCCESS"],
+    });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { ceTaskId: "ce-poll" });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(true);
+    expect(result.analysisId).toBe("analysis-after-poll");
+    expect(server.requests.filter((req) => req.url.pathname === "/api/ce/task")).toHaveLength(3);
   });
 
-  it("polls a PENDING gate until it settles OK", async () => {
+  it("blocks when the compute-engine task fails or never settles", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer({ ceStatuses: ["FAILED"] });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { ceTaskId: "ce-fail" });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.issues.join(" ")).toContain("FAILED");
+
+    const pending = await startSonarServer({ ceStatuses: ["PENDING"] });
+    servers.push(pending);
+    const pendingConfig = withSonar(setup.root, pending, {
+      scannerCommand: await writeScannerWithReport(setup.root, { ceTaskId: "ce-pending", fileName: "scanner2.cjs" }),
+      timeoutSeconds: 0.03,
+      pollMs: 5,
+    });
+    const timedOut = await verifyTask(
+      makeTask(),
+      await makeFix(setup.worktree, setup.candidate),
+      pendingConfig,
+      logger,
+    );
+    expect(timedOut.qualityGatePassed).toBe(false);
+    expect(timedOut.issues.join(" ")).toContain("did not settle");
+  });
+
+  it("cannot reuse an older passing analysis: stale report is removed and missing fresh report blocks", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const staleDir = join(setup.worktree, ".scannerwork");
+    await mkdir(staleDir, { recursive: true });
+    await writeFile(
+      join(staleDir, "report-task.txt"),
+      "projectKey=nightcoke\nceTaskId=ce-old\n",
+      "utf8",
+    );
+    const scanner = await writeScannerWithReport(setup.root, { writeReport: false });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.issues.join(" ")).toContain("report-task.txt");
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it("blocks when the scanner reports a different project or the worktree drifts", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const scriptDir = await tempDir("nightcoke-verify-script-");
+    const mismatchPath = join(scriptDir, "mismatch.cjs");
+    await writeFile(
+      mismatchPath,
+      `const fs=require("node:fs");fs.mkdirSync(".scannerwork",{recursive:true});fs.writeFileSync(".scannerwork/report-task.txt","projectKey=other-project\\nceTaskId=ce-1\\n");`,
+      "utf8",
+    );
+    const config = withSonar(setup.root, server, {
+      scannerCommand: `${process.execPath} ${mismatchPath}`,
+    });
+    const mismatch = await verifyTask(
+      makeTask(),
+      await makeFix(setup.worktree, setup.candidate),
+      config,
+      logger,
+    );
+    expect(mismatch.qualityGatePassed).toBe(false);
+    expect(mismatch.issues.join(" ")).toContain("expected nightcoke");
+
+    const dirty = await setupCandidate();
+    const scanner = await writeScannerWithReport(dirty.root);
+    const dirtyConfig = withSonar(dirty.root, server, { scannerCommand: scanner });
+    await writeFile(join(dirty.worktree, "app", "extra.txt"), "dirty\n", "utf8");
+    const dirtyResult = await verifyTask(
+      makeTask(),
+      await makeFix(dirty.worktree, dirty.candidate),
+      dirtyConfig,
+      logger,
+    );
+    expect(dirtyResult.qualityGatePassed).toBe(false);
+    expect(dirtyResult.issues.join(" ")).toContain("uncommitted changes");
+  });
+
+  it("enforces a supported Sonar context for repairs and supports a dedicated candidate project", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer({ projectKey: "nightcoke_candidate" });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root);
+    const repairTask = makeTask("repair");
+    const unsupported = withSonar(setup.root, server, {
+      scannerCommand: scanner,
+      branchAnalysis: false,
+      candidateProjectKey: "",
+    });
+    const blocked = await verifyTask(
+      repairTask,
+      await makeFix(setup.worktree, setup.candidate, { task: repairTask }),
+      unsupported,
+      logger,
+    );
+    expect(blocked.qualityGatePassed).toBe(false);
+    expect(blocked.issues.join(" ")).toContain("supported SonarQube context");
+
+    const supported = withSonar(setup.root, server, {
+      scannerCommand: scanner,
+      branchAnalysis: false,
+      candidateProjectKey: "nightcoke_candidate",
+    });
+    const passed = await verifyTask(
+      repairTask,
+      await makeFix(setup.worktree, setup.candidate, { task: repairTask }),
+      supported,
+      logger,
+    );
+    expect(passed.qualityGatePassed).toBe(true);
+    expect(passed.projectKey).toBe("nightcoke_candidate");
+    expect(passed.branch).toBe("main");
+    expect(passed.analysisId).toBe("analysis-1");
+  });
+
+  it("omits named-branch analysis when branch analysis is disabled", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const argsPath = join(setup.root, "scanner-args.json");
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = withSonar(setup.root, server, {
+      branchAnalysis: false,
+      scannerCommand: `${scanner} --record ${JSON.stringify(argsPath)}`,
+    });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(true);
+    expect(result.branch).toBeNull();
+    const events = await readFile(join(setup.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain('"branch":null');
+  });
+
+  it("polls a PENDING branch gate helper until it settles OK", async () => {
     const root = await tempDir("nightcoke-verify-");
     const logger = new RunLogger(join(root, "runs"), "run-v");
     const server = await startGateServer((_url, count) => ({
       status: 200,
       body: { projectStatus: { status: count === 1 ? "PENDING" : "OK", conditions: [] } },
     }));
-    try {
-      const config = configFor(root, {
-        sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, pollMs: 2, timeoutSeconds: 1 },
-      });
-      const gate = await waitForGate(config, "nightcoke/ms@2.1.3", logger);
-      expect(gate.status).toBe("OK");
-      expect(server.requests).toHaveLength(2);
-    } finally {
-      await server.close();
-    }
+    servers.push(server);
+    const config = configFor(root, {
+      sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, pollMs: 2, timeoutSeconds: 1 },
+    });
+    const gate = await waitForGate(config, "nightcoke/ms@2.1.3", logger);
+    expect(gate.status).toBe("OK");
+    expect(server.requests).toHaveLength(2);
   });
 
   it("returns ERROR and FAILED gate statuses without polling", async () => {
@@ -174,48 +360,26 @@ describe("verifier", () => {
         status: 200,
         body: { projectStatus: { status, conditions: [] } },
       }));
-      try {
-        const config = configFor(root, {
-          sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, pollMs: 2, timeoutSeconds: 1 },
-        });
-        const gate = await waitForGate(config, "b", logger);
-        expect(gate.status).toBe(status);
-        expect(server.requests).toHaveLength(1);
-      } finally {
-        await server.close();
-      }
+      servers.push(server);
+      const config = configFor(root, {
+        sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, pollMs: 2, timeoutSeconds: 1 },
+      });
+      const gate = await waitForGate(config, "b", logger);
+      expect(gate.status).toBe(status);
+      expect(server.requests).toHaveLength(1);
     }
   });
 
   it("reports a failing quality gate through verifyTask", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: {
-        projectStatus: {
-          status: "ERROR",
-          conditions: [{ metricKey: "new_coverage", status: "ERROR", actualValue: "10", errorThreshold: "80" }],
-        },
-      },
-    }));
-    try {
-      const scanner = await scannerScript(root, "process.exit(0);");
-      const config = configFor(root, {
-        sonar: {
-          ...BASE_SONAR,
-          token: "t",
-          hostUrl: server.url,
-          required: true,
-          scannerCommand: scanner,
-        },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
-      expect(result.qualityGatePassed).toBe(false);
-      expect(result.qualityGateStatus).toContain("new_coverage=10");
-    } finally {
-      await server.close();
-    }
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer({ gateStatus: "ERROR" });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.qualityGateStatus).toContain("new_coverage=12");
   });
 
   it("links root dependencies into the worktree and runs the coverage command", async () => {
@@ -224,76 +388,76 @@ describe("verifier", () => {
     await writeFile(join(root, "node_modules", "marker.txt"), "present\n", "utf8");
     const worktree = join(root, "worktree");
     await mkdir(worktree, { recursive: true });
+    const setup = await setupCandidate(worktree);
     const logger = new RunLogger(join(root, "runs"), "run-v");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: { projectStatus: { status: "OK", conditions: [] } },
-    }));
-    try {
-      const scanner = await scannerScript(root, "process.exit(0);");
-      const config = configFor(root, {
-        sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, required: true, scannerCommand: scanner },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(worktree), config, logger);
-      expect(result.qualityGatePassed).toBe(true);
-      expect(existsSync(join(worktree, "node_modules"))).toBe(true);
-      const events = await readFile(join(root, "runs", "events.jsonl"), "utf8");
-      expect(events).toContain("verifier.coverage_env");
-      expect(events).toContain("verifier.coverage");
-    } finally {
-      await server.close();
-    }
+    const server = await startSonarServer();
+    servers.push(server);
+    const scanner = await writeScannerWithReport(root);
+    const config = withSonar(root, server, { scannerCommand: scanner });
+    const result = await verifyTask(makeTask(), await makeFix(worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(true);
+    expect(existsSync(join(worktree, "node_modules"))).toBe(true);
+    const events = await readFile(join(root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("verifier.coverage_env");
+    expect(events).toContain("verifier.coverage");
   });
 
   it("blocks when the coverage command fails and skips the scan", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: { projectStatus: { status: "OK", conditions: [] } },
-    }));
-    try {
-      const scanner = await scannerScript(root, "process.exit(0);");
-      const config = configFor(root, {
-        coverageCommand: `${process.execPath} -e "process.exit(3)"`,
-        sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, required: true, scannerCommand: scanner },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
-      expect(result.qualityGatePassed).toBe(false);
-      expect(result.qualityGateStatus).toContain("coverage command exited 3");
-      expect(server.requests).toHaveLength(0);
-    } finally {
-      await server.close();
-    }
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = configFor(setup.root, {
+      coverageCommand: `${process.execPath} -e "process.exit(3)"`,
+      sonar: {
+        ...BASE_SONAR,
+        token: "t",
+        hostUrl: server.url,
+        projectKey: "nightcoke",
+        required: true,
+        timeoutSeconds: 0.5,
+        pollMs: 5,
+        scannerCommand: scanner,
+      },
+    });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.qualityGateStatus).toContain("coverage command exited 3");
+    expect(server.requests).toHaveLength(0);
   });
 
   it("allows explicitly empty coverage commands", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const server = await startGateServer(() => ({
-      status: 200,
-      body: { projectStatus: { status: "OK", conditions: [] } },
-    }));
-    try {
-      const scanner = await scannerScript(root, "process.exit(0);");
-      const config = configFor(root, {
-        coverageCommand: "   ",
-        sonar: { ...BASE_SONAR, token: "t", hostUrl: server.url, required: true, scannerCommand: scanner },
-      });
-      const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
-      expect(result.qualityGatePassed).toBe(true);
-      const events = await readFile(join(root, "runs", "events.jsonl"), "utf8");
-      expect(events).toContain('"skipped":true');
-    } finally {
-      await server.close();
-    }
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startSonarServer();
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = configFor(setup.root, {
+      coverageCommand: "   ",
+      sonar: {
+        ...BASE_SONAR,
+        token: "t",
+        hostUrl: server.url,
+        projectKey: "nightcoke",
+        required: true,
+        timeoutSeconds: 0.5,
+        pollMs: 5,
+        scannerCommand: scanner,
+      },
+    });
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
+    expect(result.qualityGatePassed).toBe(true);
+    const events = await readFile(join(setup.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain('"skipped":true');
   });
 
-  it("times out with a gate error when the gate never answers", async () => {
-    const root = await tempDir("nightcoke-verify-");
-    const logger = new RunLogger(join(root, "runs"), "run-v");
-    const scanner = await scannerScript(root, "process.exit(0);");
-    const config = configFor(root, {
+  it("fails closed when the scanner host never answers", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = configFor(setup.root, {
+      coverageCommand: "true",
       sonar: {
         ...BASE_SONAR,
         token: "t",
@@ -304,9 +468,104 @@ describe("verifier", () => {
         scannerCommand: scanner,
       },
     });
-    const result = await verifyTask(makeTask(), await makeFix(root), config, logger);
+    const result = await verifyTask(makeTask(), await makeFix(setup.worktree, setup.candidate), config, logger);
     expect(result.qualityGatePassed).toBe(false);
-    expect(result.issues.join(" ")).toContain("quality gate did not settle");
+    expect(result.issues.join(" ")).toContain("quality gate unavailable");
     await expect(getQualityGate(config.sonar)).rejects.toThrow();
+  });
+
+  it("cannot approve a fresh candidate from an older or project-level OK", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startGateServer((url) => {
+      if (url.pathname === "/api/ce/task") {
+        return {
+          status: 200,
+          body: {
+            task: {
+              id: url.searchParams.get("id") ?? "ce-fresh",
+              status: "SUCCESS",
+              analysisId: "analysis-new",
+              componentKey: "nightcoke",
+            },
+          },
+        };
+      }
+      if (url.pathname === "/api/qualitygates/project_status") {
+        const analysisId = url.searchParams.get("analysisId");
+        // Only an older analysis (or a project-level call with no analysisId)
+        // is OK; the fresh analysis must make verification fail closed.
+        const status = analysisId === "analysis-new" ? "ERROR" : "OK";
+        return {
+          status: 200,
+          body: {
+            projectStatus: {
+              status,
+              conditions:
+                status === "OK"
+                  ? []
+                  : [{ metricKey: "new_coverage", status: "ERROR", actualValue: "5", errorThreshold: "80" }],
+            },
+          },
+        };
+      }
+      return { status: 404, body: {} };
+    });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { ceTaskId: "ce-fresh" });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(
+      makeTask(),
+      await makeFix(setup.worktree, setup.candidate),
+      config,
+      logger,
+    );
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.qualityGateStatus).toContain("new_coverage=5");
+    const gateRequests = server.requests.filter(
+      (req) => req.url.pathname === "/api/qualitygates/project_status",
+    );
+    expect(gateRequests).toHaveLength(1);
+    expect(gateRequests[0]?.url.searchParams.get("analysisId")).toBe("analysis-new");
+    expect(gateRequests[0]?.url.searchParams.get("projectKey")).toBeNull();
+    expect(gateRequests[0]?.url.searchParams.get("branch")).toBeNull();
+  });
+
+  it("blocks when the CE task belongs to another component and never queries its gate", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-v");
+    const server = await startGateServer((url) => {
+      if (url.pathname === "/api/ce/task") {
+        return {
+          status: 200,
+          body: {
+            task: {
+              id: "ce-foreign",
+              status: "SUCCESS",
+              analysisId: "analysis-foreign",
+              componentKey: "other-project",
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: { projectStatus: { status: "OK", conditions: [] } },
+      };
+    });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root, { ceTaskId: "ce-foreign" });
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const result = await verifyTask(
+      makeTask(),
+      await makeFix(setup.worktree, setup.candidate),
+      config,
+      logger,
+    );
+    expect(result.qualityGatePassed).toBe(false);
+    expect(result.issues.join(" ")).toContain("other-project");
+    expect(
+      server.requests.some((req) => req.url.pathname === "/api/qualitygates/project_status"),
+    ).toBe(false);
   });
 });

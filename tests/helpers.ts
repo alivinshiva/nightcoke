@@ -72,6 +72,7 @@ export const BASE_SONAR: SonarConfig = {
   token: "",
   hostUrl: "http://127.0.0.1:1",
   projectKey: "nightcoke",
+  candidateProjectKey: "",
   organization: "test-org",
   branch: "",
   branchAnalysis: true,
@@ -141,4 +142,93 @@ export async function startGateServer(
 
 export async function makeDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
+}
+
+/**
+ * Fake SonarQube server with compute-engine task lookup and analysis-id gate
+ * checks. It fails the test contract if a scanner tries to use a project-level
+ * gate without a fresh analysis id.
+ */
+export async function startSonarServer(
+  options: {
+    projectKey?: string;
+    gateStatus?: string;
+    analysisId?: string;
+    ceStatuses?: string[];
+  } = {},
+): Promise<GateServer> {
+  const projectKey = options.projectKey ?? "nightcoke";
+  const analysisId = options.analysisId ?? "analysis-1";
+  const ceStatuses = options.ceStatuses ?? ["SUCCESS"];
+  let ceCalls = 0;
+  return startGateServer((url) => {
+    if (url.pathname === "/api/ce/task") {
+      const status = ceStatuses[Math.min(ceCalls, ceStatuses.length - 1)] ?? "SUCCESS";
+      ceCalls += 1;
+      return {
+        status: 200,
+        body: {
+          task: {
+            id: url.searchParams.get("id") ?? "ce-task-1",
+            status,
+            analysisId: status === "SUCCESS" ? analysisId : undefined,
+            componentKey: projectKey,
+          },
+        },
+      };
+    }
+    if (url.pathname === "/api/qualitygates/project_status") {
+      const analysis = url.searchParams.get("analysisId");
+      if (!analysis) {
+        return { status: 400, body: { errors: [{ msg: "analysisId required" }] } };
+      }
+      const status = options.gateStatus ?? "OK";
+      return {
+        status: 200,
+        body: {
+          projectStatus: {
+            status,
+            conditions:
+              status === "OK"
+                ? [{ metricKey: "new_coverage", status: "OK", actualValue: "90", errorThreshold: "80" }]
+                : [{ metricKey: "new_coverage", status: "ERROR", actualValue: "12", errorThreshold: "80" }],
+          },
+        },
+      };
+    }
+    return { status: 404, body: { errors: [] } };
+  });
+}
+
+/** Write a scanner stub that leaves fresh report-task.txt metadata on success. */
+export async function writeScannerWithReport(
+  _root: string,
+  options: { exitCode?: number; ceTaskId?: string; fileName?: string; writeReport?: boolean } = {},
+): Promise<string> {
+  // Scanner stubs live outside the worktree so they can never dirty the
+  // candidate revision that verification checks.
+  const dir = await tempDir("nightcoke-scanner-");
+  const scriptPath = join(dir, options.fileName ?? "scanner.cjs");
+  const content = `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (process.env.FAKE_LOG) {
+  fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: "scanner", args, cwd: process.cwd() }) + "\\n");
+}
+if (process.env.FAKE_SCANNER_SLEEP_MS) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SCANNER_SLEEP_MS));
+}
+const code = ${options.exitCode ?? 0};
+if (code === 0 && ${options.writeReport === false ? "false" : "true"}) {
+  const dir = path.join(process.cwd(), ".scannerwork");
+  fs.mkdirSync(dir, { recursive: true });
+  const projectKey = process.env.SONAR_PROJECT_KEY || "nightcoke";
+  fs.writeFileSync(path.join(dir, "report-task.txt"),
+    "projectKey=" + projectKey + "\\n" +
+    "ceTaskId=${options.ceTaskId ?? "ce-task-1"}\\n" +
+    "dashboardUrl=https://sonar.example/dashboard?id=" + encodeURIComponent(projectKey) + "\\n");
+}
+process.exit(code);`;
+  await writeFile(scriptPath, content, "utf8");
+  return `${process.execPath} ${scriptPath}`;
 }

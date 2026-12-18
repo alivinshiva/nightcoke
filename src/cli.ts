@@ -4,19 +4,25 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadConfig, parseModels } from "./lib/env.js";
 import { runProcess } from "./lib/exec.js";
-import { loadState, statePath } from "./lib/state.js";
+import { RunLogger } from "./lib/log.js";
+import { listRuns } from "./lib/run-dirs.js";
+import { loadState, recomputeStats, requeueTask, saveState, statePath } from "./lib/state.js";
 import { writeMorningReport } from "./agents/reporter.js";
-import { ensureRun, runForHours, runOnce } from "./orchestrator/crew.js";
-import type { CrewConfig } from "./types.js";
+import { startDashboard } from "./dashboard/server.js";
+import { ensureRun, runForHours, runOnce, runRepair } from "./orchestrator/crew.js";
+import type { CrewConfig, CrewState } from "./types.js";
 
 export function helpText(): string {
-  return `NightCoke — overnight dependency crew
+  return `NightCoke — overnight dependency + repair crew
 
 Usage:
   pnpm run doctor             Check keys, tools, target, SonarQube
   pnpm status                 Show the durable checkpoint summary
   pnpm once                   Run one full Scout -> Fixer -> Verifier -> Reporter cycle
   pnpm night-shift            Run for NIGHTCOKE_HOURS (default 6), unattended
+  pnpm repair                 Run one configured check and repair it if failing
+  pnpm requeue <task-id>      Requeue a handoff task after a maintainer review
+  pnpm dashboard              Read-only morning dashboard on 127.0.0.1
   pnpm report                 Rebuild runs/morning-report.md from state
   pnpm reset                  Archive runs/state.json and start a fresh run
 
@@ -24,6 +30,9 @@ Options:
   --hours <n>                 Override NIGHTCOKE_HOURS
   --target <path>             Override NIGHTCOKE_TARGET
   --models <a,b,c>            Override NIGHTCOKE_MODELS
+  --check <command>           Acceptance check for \`repair\` (default NIGHTCOKE_REPAIR_CHECK)
+  --run-dir <path>            Select an explicit run directory
+  --port <n>                  Override NIGHTCOKE_DASHBOARD_PORT
   --dry-run                   Scout + report only (no edits, no Tirion)
   -h, --help                  Show this help`;
 }
@@ -96,6 +105,11 @@ export async function doctorChecks(config: CrewConfig): Promise<DoctorCheck[]> {
     ok: Boolean(config.sonar.organization),
     detail: config.sonar.organization || "SONAR_ORGANIZATION is not set",
   });
+  checks.push({
+    name: "repair check",
+    ok: Boolean(config.repairCheckCommand),
+    detail: config.repairCheckCommand || "NIGHTCOKE_REPAIR_CHECK is not set",
+  });
 
   const state = await loadState(config.runsDir);
   checks.push({
@@ -120,12 +134,19 @@ export async function doctor(config: CrewConfig): Promise<number> {
   return 0;
 }
 
+async function statusState(config: CrewConfig): Promise<{ state: CrewState | null; dir: string }> {
+  const runs = await listRuns(config.runsDir);
+  const latest = runs[0];
+  return latest ? { state: latest.state, dir: latest.dir } : { state: null, dir: config.runsDir };
+}
+
 export async function status(config: CrewConfig): Promise<void> {
-  const state = await loadState(config.runsDir);
+  const { state, dir } = await statusState(config);
   if (!state) {
     console.log("No checkpoint yet. Run `pnpm once` or `pnpm night-shift` first.");
     return;
   }
+  if (dir !== config.runsDir) console.log(`run dir  ${dir}`);
   console.log(`run      ${state.runId}`);
   console.log(`started  ${state.startedAt}`);
   console.log(`heartbeat ${state.heartbeatAt}`);
@@ -136,8 +157,26 @@ export async function status(config: CrewConfig): Promise<void> {
   );
   for (const task of state.tasks) {
     console.log(
-      `- ${task.name} ${task.current} -> ${task.latest} [${task.status}] attempts=${task.attempts}${task.error ? ` (${task.error})` : ""}`,
+      `- ${task.name}${task.kind === "repair" ? " (repair)" : ""} ${task.current} -> ${task.latest} [${task.status}] attempts=${task.attempts}${task.error ? ` (${task.error})` : ""}`,
     );
+    if (task.repair) {
+      console.log(
+        `  repair: check=${task.repair.checkCommand} baselineExit=${task.repair.exitCode}${task.repair.timedOut ? " (timed out)" : ""} summary=${task.repair.summary}`,
+      );
+    }
+    if (task.handoff) {
+      const h = task.handoff;
+      console.log(
+        `  handoff: step=${h.failedStep}${h.command ? ` command=${h.command}` : ""}${h.exitCode !== undefined && h.exitCode !== null ? ` exit=${h.exitCode}` : ""}${h.branch ? ` branch=${h.branch}` : ""}${h.worktree ? ` worktree=${h.worktree}` : ""}${h.candidateSha ? ` candidate=${h.candidateSha}` : ""}`,
+      );
+      if (h.excerpt) console.log(`  excerpt: ${h.excerpt.replace(/\s+/g, " ").slice(0, 400)}`);
+      console.log(`  next: ${h.nextAction}`);
+    }
+    if (task.verification?.analysisId) {
+      console.log(
+        `  verification: candidate=${task.verification.candidateSha ?? "?"} analysis=${task.verification.analysisId} gate=${task.verification.qualityGateStatus}${task.verification.branch ? ` branch=${task.verification.branch}` : ""}`,
+      );
+    }
   }
 }
 
@@ -147,6 +186,50 @@ export async function reset(config: CrewConfig): Promise<string> {
   const archive = `${path}.archived-${new Date().toISOString().replace(/[:.]/g, "-")}`;
   await rename(path, archive);
   return `Archived checkpoint to ${archive}`;
+}
+
+async function requeue(
+  config: CrewConfig,
+  taskArg: string,
+  runDir?: string,
+): Promise<number> {
+  const runs = await listRuns(runDir ?? config.runsDir);
+  for (const run of runs) {
+    const matches = run.state.tasks.filter(
+      (task) => task.id === taskArg || task.id.startsWith(taskArg),
+    );
+    if (matches.length === 0) continue;
+    if (matches.length > 1) {
+      console.log(`Task prefix "${taskArg}" matches multiple tasks: ${matches.map((task) => task.id).join(", ")}`);
+      return 1;
+    }
+    const task = matches[0];
+    if (!task) continue;
+    if (task.status !== "needs_attention") {
+      console.log(`Task ${task.id} is ${task.status}; only needs_attention tasks can be requeued.`);
+      return 1;
+    }
+    const previous = task.handoff;
+    requeueTask(task);
+    recomputeStats(run.state);
+    await saveState(run.dir, run.state);
+    const logger = new RunLogger(run.dir, run.state.runId);
+    await logger.event("handoff.requeued", {
+      task: task.id,
+      previousReason: previous?.reason ?? null,
+      previousWorktree: previous?.worktree ?? null,
+      previousCandidate: previous?.candidateSha ?? null,
+    });
+    await logger.step(`Requeued ${task.name} after maintainer review.`, {
+      task: task.id,
+      runDir: run.dir,
+      previousCandidate: previous?.candidateSha ?? null,
+    });
+    console.log(`Requeued ${task.id} in ${run.dir}. Previous worktree: ${previous?.worktree ?? "none"}`);
+    return 0;
+  }
+  console.log(`No needs_attention task matching "${taskArg}" found in ${runDir ?? config.runsDir}.`);
+  return 1;
 }
 
 function mergeOverrides(
@@ -174,6 +257,9 @@ export async function main(
       hours: { type: "string" },
       target: { type: "string" },
       models: { type: "string" },
+      check: { type: "string" },
+      "run-dir": { type: "string" },
+      port: { type: "string" },
       "dry-run": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -189,15 +275,20 @@ export async function main(
   if (values.hours) cliOverrides.hours = Number(values.hours);
   if (values.target) cliOverrides.targetDir = resolve(process.cwd(), values.target);
   if (values.models) cliOverrides.models = parseModels(values.models);
+  if (values.check) cliOverrides.repairCheckCommand = values.check;
+  if (values.port) cliOverrides.dashboardPort = Number(values.port);
   if (values["dry-run"]) cliOverrides.dryRun = true;
   const config = loadConfig(mergeOverrides(overrides, cliOverrides));
+  const runDir = values["run-dir"] ? resolve(process.cwd(), values["run-dir"]) : undefined;
 
   switch (command) {
     case "doctor":
       return doctor(config);
-    case "status":
-      await status(config);
+    case "status": {
+      const view = runDir ? { ...config, runsDir: runDir } : config;
+      await status(view);
       return 0;
+    }
     case "once": {
       const handle = await runOnce(config);
       console.log(
@@ -210,6 +301,40 @@ export async function main(
       console.log(
         `Shift complete. ${handle.state.stats.verified} verified, ${handle.state.stats.failed} failed.`,
       );
+      return 0;
+    }
+    case "repair": {
+      const handle = await runRepair(config, { runDir });
+      if (handle.clean) {
+        console.log(`Check passed: ${config.repairCheckCommand}. No repair task created.`);
+        return 0;
+      }
+      if (handle.handoff) {
+        console.log(
+          `Repair needs attention (${handle.handoff.reason}). ${handle.handoff.nextAction}`,
+        );
+      } else {
+        console.log(
+          `Repair complete. ${handle.state.stats.verified} verified, ${handle.state.stats.failed} failed. Run dir: ${handle.runDir}`,
+        );
+      }
+      return 0;
+    }
+    case "requeue": {
+      const taskArg = positionals[1];
+      if (!taskArg) {
+        console.log("Usage: pnpm requeue <task-id>");
+        return 1;
+      }
+      return requeue(config, taskArg, runDir);
+    }
+    case "dashboard": {
+      const server = await startDashboard({
+        runsDir: config.runsDir,
+        port: config.dashboardPort,
+        selectedRunDir: runDir,
+      });
+      console.log(`NightCoke dashboard (read-only): ${server.url}`);
       return 0;
     }
     case "report": {

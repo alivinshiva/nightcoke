@@ -17,6 +17,9 @@
     "status": "tsx src/index.ts status",
     "once": "tsx src/index.ts once",
     "night-shift": "tsx src/index.ts run",
+    "repair": "tsx src/index.ts repair",
+    "requeue": "tsx src/index.ts requeue",
+    "dashboard": "tsx src/index.ts dashboard",
     "report": "tsx src/index.ts report",
     "reset": "tsx src/index.ts reset",
     "sonar": "npx --yes @sonar/scan"

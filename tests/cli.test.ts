@@ -59,6 +59,7 @@ process.exit(0);
       token: "sonar-token",
       hostUrl: "http://127.0.0.1:1",
       projectKey: "nightcoke",
+      candidateProjectKey: "",
       organization: "test-org",
       branch: "",
       branchAnalysis: true,
@@ -108,6 +109,7 @@ describe("doctor", () => {
         token: "",
         hostUrl: "http://127.0.0.1:1",
         projectKey: "nightcoke",
+        candidateProjectKey: "",
         organization: "",
         branch: "",
         branchAnalysis: true,
@@ -203,7 +205,27 @@ describe("CLI dispatcher", () => {
     const output = log.mock.calls.flat().join("\n");
     expect(output).toContain("NightCoke");
     expect(output).toContain("night-shift");
+    expect(output).toContain("repair");
+    expect(output).toContain("requeue");
+    expect(output).toContain("dashboard");
     expect(helpText()).toContain("--dry-run");
+    expect(helpText()).toContain("--check");
+    expect(helpText()).toContain("--run-dir");
+    expect(helpText()).toContain("--port");
+  });
+
+  it("dispatches a clean repair check without creating state", async () => {
+    const project = await makeCliProject();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await withEnv(
+      { PATH: `${project.bin}:${process.env.PATH ?? ""}` },
+      async () => {
+        expect(await main(["repair", "--check", "true"], project.config)).toBe(0);
+      },
+    );
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("Check passed");
+    expect(existsSync(join(project.root, "runs", "state.json"))).toBe(false);
   });
 
   it("dispatches status, report, reset, once, run, and doctor", async () => {

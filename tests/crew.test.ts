@@ -9,7 +9,7 @@ import {
   configFor,
   gitCommitAll,
   gitInit,
-  startGateServer,
+  startSonarServer,
   tempDir,
   withEnv,
   writeExecutable,
@@ -21,7 +21,7 @@ const { runAgentMock } = vi.hoisted(() => ({ runAgentMock: vi.fn() }));
 vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
 
 import { runForHours, runOnce } from "../src/orchestrator/crew";
-import { loadState } from "../src/lib/state";
+import { createState, createTask, loadState, saveState } from "../src/lib/state";
 import { runProcess } from "../src/lib/exec";
 
 const ONE_TASK = JSON.stringify({
@@ -93,10 +93,22 @@ process.exit(0);
 
 const FAKE_SCANNER = `
 const fs = require("node:fs");
+const path = require("node:path");
 if (process.env.FAKE_LOG) {
   fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ tool: "scanner", args: process.argv.slice(2), cwd: process.cwd() }) + "\\n");
 }
-process.exit(Number(process.env.FAKE_SCANNER_EXIT || "0"));
+const code = Number(process.env.FAKE_SCANNER_EXIT || "0");
+if (code === 0) {
+  const dir = path.join(process.cwd(), ".scannerwork");
+  fs.mkdirSync(dir, { recursive: true });
+  const projectKey = process.env.SONAR_PROJECT_KEY || "nightcoke";
+  fs.writeFileSync(
+    path.join(dir, "report-task.txt"),
+    "projectKey=" + projectKey + "\\nceTaskId=ce-crew-1\\n" +
+      "dashboardUrl=https://sonar.example/dashboard?id=" + encodeURIComponent(projectKey) + "\\n",
+  );
+}
+process.exit(code);
 `;
 
 type Extra = Partial<Omit<CrewConfig, "sonar" | "tirion">> & {
@@ -109,7 +121,7 @@ async function setupProject(options: { gateStatus?: string; env?: Record<string,
   await gitInit(root);
   const app = join(root, "app");
   await mkdir(app, { recursive: true });
-  await writeFile(join(root, ".gitignore"), ".nightcoke/\nnode_modules\n", "utf8");
+  await writeFile(join(root, ".gitignore"), ".nightcoke/\n.scannerwork/\nnode_modules\n", "utf8");
   await writeFile(
     join(app, "package.json"),
     `${JSON.stringify(
@@ -137,18 +149,7 @@ async function setupProject(options: { gateStatus?: string; env?: Record<string,
   const scanner = join(root, "scanner.cjs");
   await writeFile(scanner, FAKE_SCANNER, "utf8");
 
-  const gate = await startGateServer(() => ({
-    status: 200,
-    body: {
-      projectStatus: {
-        status: options.gateStatus ?? "OK",
-        conditions:
-          (options.gateStatus ?? "OK") === "OK"
-            ? [{ metricKey: "new_coverage", status: "OK", actualValue: "90", errorThreshold: "80" }]
-            : [{ metricKey: "new_coverage", status: "ERROR", actualValue: "12", errorThreshold: "80" }],
-      },
-    },
-  }));
+  const gate = await startSonarServer({ projectKey: "nightcoke", gateStatus: options.gateStatus });
   serverList.push(gate);
   const log = join(root, "calls.jsonl");
 
@@ -298,10 +299,18 @@ describe("crew orchestrator integration", () => {
       expect(task?.attempts).toBe(1);
       expect(task?.error).toContain("tests failed after Tirion");
       const failHead = await runProcess("git", ["rev-parse", "HEAD"], { cwd: project.root });
-      const failedBranch = await runProcess("git", ["rev-parse", "nightcoke/ms@2.1.3"], {
+      const reviewBranch = await runProcess("git", ["rev-parse", "nightcoke/ms@2.1.3"], {
         cwd: project.root,
       });
-      expect(failedBranch.stdout.trim()).toBe(failHead.stdout.trim());
+      expect(reviewBranch.code).not.toBe(0);
+      const candidateBranch = await runProcess(
+        "git",
+        ["rev-parse", "nightcoke-candidates/ms_2.1.3-a1"],
+        { cwd: project.root },
+      );
+      expect(candidateBranch.code).toBe(0);
+      expect(candidateBranch.stdout.trim()).not.toBe(failHead.stdout.trim());
+      expect(task?.candidate?.candidateSha).toBe(candidateBranch.stdout.trim());
     });
 
     await withEnv({ ...project.env, FAKE_TEST_EXIT: "0" }, async () => {
@@ -324,8 +333,11 @@ describe("crew orchestrator integration", () => {
       await runOnce(config);
       const third = await runOnce(config);
       const task = third.state.tasks[0];
-      expect(task?.status).toBe("failed");
+      expect(task?.status).toBe("needs_attention");
       expect(task?.attempts).toBe(2);
+      expect(task?.handoff).toBeTruthy();
+      expect(task?.handoff?.failedStep).toBeTruthy();
+      expect(task?.handoff?.nextAction).toContain("requeue");
       expect(third.state.cycle).toBe(3);
       const log = await calls(project.log);
       expect(log.filter((entry) => entry.tool === "tirion")).toHaveLength(2);
@@ -410,7 +422,7 @@ describe("crew orchestrator integration", () => {
       const handle = await runOnce(config);
       const task = handle.state.tasks[0];
       expect(task?.status).toBe("failed");
-      expect(task?.error).toContain("verified but commit failed");
+      expect(task?.error).toContain("candidate commit failed");
       expect(handle.state.completed).toEqual([]);
     });
   });
@@ -479,6 +491,62 @@ describe("crew orchestrator integration", () => {
       const events = await readFile(join(project.root, "runs", "events.jsonl"), "utf8");
       expect(events).toContain('"stopRequested":true');
       expect(existsSync(join(project.root, "runs", "state.json"))).toBe(true);
+    });
+  });
+
+  it("skips a retained handoff on restart while a later queued task still runs", async () => {
+    const project = await setupProject();
+    const config = project.buildConfig({ maxAttempts: 1 });
+    const state = createState(project.app);
+    const blocked = createTask({
+      name: "ms",
+      current: "2.1.2",
+      wanted: "2.1.3",
+      latest: "2.1.3",
+      dependencyType: "dependencies",
+      priority: 3,
+      reason: "outdated",
+    });
+    blocked.status = "needs_attention";
+    const retained = join(project.root, ".nightcoke", "worktrees", "retained-handoff");
+    await mkdir(retained, { recursive: true });
+    await writeFile(join(retained, "evidence.txt"), "keep me\n", "utf8");
+    blocked.worktree = retained;
+    blocked.handoff = {
+      reason: "retry limit reached",
+      failedStep: "tests",
+      command: "npm test",
+      exitCode: 1,
+      excerpt: "still failing",
+      worktree: retained,
+      nextAction: "Inspect and requeue",
+      createdAt: new Date().toISOString(),
+    };
+    const later = createTask({
+      name: "debug",
+      current: "4.3.4",
+      wanted: "4.4.3",
+      latest: "4.4.3",
+      dependencyType: "dependencies",
+      priority: 2,
+      reason: "outdated",
+    });
+    state.tasks.push(blocked, later);
+    await saveState(join(project.root, "runs"), state);
+
+    await withEnv({ ...project.env, FAKE_OUTDATED: TWO_TASKS }, async () => {
+      const handle = await runOnce(config);
+      const blockedAfter = handle.state.tasks.find((task) => task.id === blocked.id);
+      const laterAfter = handle.state.tasks.find((task) => task.id === later.id);
+      expect(blockedAfter?.status).toBe("needs_attention");
+      expect(blockedAfter?.handoff?.reason).toBe("retry limit reached");
+      expect(existsSync(join(retained, "evidence.txt"))).toBe(true);
+      expect(laterAfter?.status).toBe("verified");
+      expect(laterAfter?.attempts).toBe(1);
+      expect(handle.state.stats.blocked).toBe(1);
+      expect(handle.state.stats.verified).toBe(1);
+      const log = await calls(project.log);
+      expect(log.filter((entry) => entry.tool === "tirion")).toHaveLength(1);
     });
   });
 });

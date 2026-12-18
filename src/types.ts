@@ -5,7 +5,61 @@ export type TaskStatus =
   | "verifying"
   | "verified"
   | "failed"
-  | "blocked";
+  | "blocked"
+  | "needs_attention";
+
+export type TaskKind = "dependency" | "repair";
+
+export interface CheckOutcome {
+  label: string;
+  command: string;
+  code: number;
+  timedOut: boolean;
+  excerpt: string;
+}
+
+export interface CandidateRecord {
+  baseSha: string;
+  candidateSha: string;
+  candidateRef: string;
+  files: string[];
+  createdAt: string;
+}
+
+export interface AnalysisEvidence {
+  ceTaskId: string;
+  analysisId: string;
+  projectKey: string;
+  branch?: string;
+  pullRequest?: string;
+  dashboardUrl?: string;
+  gateStatus: string;
+}
+
+export interface RepairEvidence {
+  checkCommand: string;
+  baseSha: string;
+  exitCode: number;
+  timedOut: boolean;
+  excerpt: string;
+  summary: string;
+  failedStep: string;
+  suggestedNextStep: string;
+  confirmedAt: string;
+}
+
+export interface HandoffRecord {
+  reason: string;
+  failedStep: string;
+  command?: string;
+  exitCode?: number | null;
+  excerpt?: string;
+  branch?: string;
+  worktree?: string;
+  candidateSha?: string;
+  nextAction: string;
+  createdAt: string;
+}
 
 export interface VerificationResult {
   testsPassed: boolean;
@@ -14,10 +68,21 @@ export interface VerificationResult {
   testCommand: string;
   summary: string;
   issues: string[];
+  checks?: CheckOutcome[];
+  candidateSha?: string;
+  candidateRef?: string;
+  projectKey?: string;
+  branch?: string | null;
+  pullRequest?: string | null;
+  ceTaskId?: string;
+  analysisId?: string;
+  analysisStatus?: string;
+  dashboardUrl?: string;
 }
 
 export interface DependencyTask {
   id: string;
+  kind?: TaskKind;
   name: string;
   current: string;
   wanted: string;
@@ -31,6 +96,11 @@ export interface DependencyTask {
   worktree?: string;
   error?: string;
   verification?: VerificationResult;
+  repair?: RepairEvidence;
+  candidate?: CandidateRecord;
+  candidateHistory?: CandidateRecord[];
+  handoff?: HandoffRecord;
+  handoffHistory?: HandoffRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -60,6 +130,7 @@ export interface SonarConfig {
   token: string;
   hostUrl: string;
   projectKey: string;
+  candidateProjectKey: string;
   organization: string;
   branch: string;
   branchAnalysis: boolean;
@@ -90,6 +161,10 @@ export interface CrewConfig {
   maxAttempts: number;
   testCommand: string;
   coverageCommand: string;
+  typecheckCommand: string;
+  repairCheckCommand: string;
+  protectedPaths: string[];
+  dashboardPort: number;
   npmBin: string;
   dryRun: boolean;
   sonar: SonarConfig;
