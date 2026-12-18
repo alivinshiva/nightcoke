@@ -206,6 +206,24 @@ describe("morning dashboard", () => {
       runs: unknown[];
     };
     expect(absentPayload.runs).toEqual([]);
+
+    // A checkpoint without events or report is still readable.
+    const stateOnlyDir = join(fixture.runsDir, "state-only");
+    const stateOnly = createState("/tmp/target");
+    stateOnly.runId = "state-only";
+    stateOnly.startedAt = "2026-12-18T11:00:00.000Z";
+    await saveState(stateOnlyDir, stateOnly);
+    const withStateOnly = await start(fixture.runsDir);
+    const stateOnlyPayload = (await (
+      await fetch(`${withStateOnly.url}api/run?run=state-only`)
+    ).json()) as {
+      selected: string;
+      events: unknown[];
+      report: unknown;
+    };
+    expect(stateOnlyPayload.selected).toBe("state-only");
+    expect(stateOnlyPayload.events).toEqual([]);
+    expect(stateOnlyPayload.report).toBeNull();
   });
 
   it("escapes untrusted report/event text in the page script via textContent only", () => {

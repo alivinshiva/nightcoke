@@ -24,7 +24,13 @@ vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
 import { runProcess } from "../src/lib/exec";
 import { loadState, saveState, createState, createRepairTask } from "../src/lib/state";
 import { headSha } from "../src/lib/git";
-import { runConfiguredCheck } from "../src/agents/repair";
+import {
+  fallbackRepairTriage,
+  matchesProtectedPath,
+  runConfiguredCheck,
+  triageRepairFailure,
+} from "../src/agents/repair";
+import { RunLogger } from "../src/lib/log";
 import { main, status } from "../src/cli";
 import { runRepair } from "../src/orchestrator/crew";
 
@@ -726,5 +732,149 @@ describe("repair shift", () => {
       );
       expect(gate?.url.searchParams.get("analysisId")).toBe("analysis-repair-1");
     });
+  });
+
+  it("resumes a saved candidate without an analysis checkpoint by running checks and verification once", async () => {
+    const project = await setupRepairProject();
+    const config = project.buildConfig();
+    await withEnv(project.env, async () => {
+      const base = project.baseSha;
+      await writeFile(
+        join(project.root, "app", "index.js"),
+        "export const value = 2; // fixed\n",
+        "utf8",
+      );
+      await gitCommitAll(project.root, "candidate");
+      const candidateSha = await headSha(project.root);
+      const candidateRef = "nightcoke-candidates/resume-candidate";
+      await runProcess("git", ["branch", "-f", candidateRef, candidateSha], { cwd: project.root });
+      await runProcess("git", ["reset", "--hard", base], { cwd: project.root });
+      const worktree = join(project.root, ".nightcoke", "worktrees", "resume-candidate");
+      await mkdir(join(project.root, ".nightcoke", "worktrees"), { recursive: true });
+      expect((await runProcess("git", ["worktree", "add", worktree, candidateRef], { cwd: project.root })).code).toBe(0);
+
+      const state = createState(project.root);
+      state.cycle = 1;
+      const task = createRepairTask({
+        checkCommand: config.repairCheckCommand,
+        baseSha: base,
+        repair: {
+          checkCommand: config.repairCheckCommand,
+          baseSha: base,
+          exitCode: 1,
+          timedOut: false,
+          excerpt: "not fixed",
+          summary: "baseline failure",
+          failedStep: "acceptance check",
+          suggestedNextStep: "fix app",
+          confirmedAt: new Date().toISOString(),
+        },
+      });
+      task.status = "verifying";
+      task.attempts = 1;
+      task.worktree = worktree;
+      task.candidate = {
+        baseSha: base,
+        candidateSha,
+        candidateRef,
+        files: ["app/index.js"],
+        createdAt: new Date().toISOString(),
+      };
+      state.tasks.push(task);
+      const runDir = join(project.runsDir, state.runId);
+      await saveState(runDir, state);
+
+      const handle = await runRepair(config);
+      const resumed = handle.state.tasks[0];
+      expect(resumed?.status).toBe("verified");
+      expect(resumed?.attempts).toBe(1);
+      expect(resumed?.verification?.analysisId).toBe("analysis-repair-1");
+      const calls = await project.calls();
+      expect(calls.filter((call) => call.tool === "tirion")).toHaveLength(0);
+      expect(calls.filter((call) => call.tool === "scanner")).toHaveLength(1);
+      const review = await runProcess("git", ["rev-parse", `nightcoke/${resumed?.id}`], {
+        cwd: project.root,
+      });
+      expect(review.stdout.trim()).toBe(candidateSha);
+    });
+  });
+
+  it("runs configured test and typecheck checks after Tirion and hands off a typecheck failure", async () => {
+    const project = await setupRepairProject();
+    const config = project.buildConfig({
+      maxAttempts: 1,
+      testCommand: `${process.execPath} -e "process.exit(0)"`,
+      typecheckCommand: `${process.execPath} -e "process.exit(3)"`,
+    });
+    await withEnv(project.env, async () => {
+      const handle = await runRepair(config);
+      const task = handle.state.tasks[0];
+      expect(task?.status).toBe("needs_attention");
+      expect(task?.handoff?.failedStep).toBe("typecheck");
+      expect(task?.handoff?.exitCode).toBe(3);
+      expect(task?.candidate?.candidateSha).toBeTruthy();
+      expect(task?.handoff?.reason).toContain("typecheck failed after Tirion");
+      expect(task?.handoff?.command).toBe(config.typecheckCommand);
+      const events = (await readFile(join(handle.runDir, "events.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string; label?: string });
+      expect(events.filter((event) => event.type === "fixer.check").map((event) => event.label)).toEqual([
+        "acceptance check",
+        "test suite",
+        "typecheck",
+      ]);
+    });
+  });
+
+  it("falls back when triage output is not JSON or the model fails, and merges partial triage fields", async () => {
+    const project = await setupRepairProject();
+    const config = project.buildConfig();
+    const logger = new RunLogger(join(project.runsDir, "triage-unit"), "run-triage");
+    const outcome = {
+      label: "acceptance check",
+      command: "npm test",
+      code: 1,
+      timedOut: false,
+      excerpt: "boom failure",
+    };
+    expect(fallbackRepairTriage({ ...outcome, excerpt: "" }).summary).toContain("no output");
+
+    runAgentMock.mockResolvedValueOnce({ content: "not json at all", model: "m" });
+    const invalid = await triageRepairFailure(outcome, config, logger);
+    expect(invalid.summary).toContain("boom failure");
+    expect(invalid.model).toBeUndefined();
+
+    runAgentMock.mockRejectedValueOnce(new Error("model offline"));
+    const failed = await triageRepairFailure(outcome, config, logger);
+    expect(failed.suggestedNextStep).toContain("Inspect the failing check");
+
+    runAgentMock.mockResolvedValueOnce({
+      content: JSON.stringify({ summary: "short summary", failedStep: "check", suggestedNextStep: "" }),
+      model: "test:model",
+    });
+    const merged = await triageRepairFailure(outcome, config, logger);
+    expect(merged.summary).toBe("short summary");
+    expect(merged.failedStep).toBe("check");
+    expect(merged.suggestedNextStep).toContain("Inspect the failing check");
+    expect(merged.model).toBe("test:model");
+
+    const events = (await readFile(join(project.runsDir, "triage-unit", "events.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { type: string });
+    expect(events.filter((event) => event.type === "repair.triage_fallback")).toHaveLength(2);
+    expect(events.some((event) => event.type === "repair.triaged")).toBe(true);
+  });
+
+  it("matches protected glob patterns including wildcards and directory prefixes", () => {
+    expect(matchesProtectedPath("tests/sample.test.js", ["tests/**"])).toBe(true);
+    expect(matchesProtectedPath("./tests/sample.test.js", ["tests/**"])).toBe(true);
+    expect(matchesProtectedPath("src/a.js", ["src/?.js"])).toBe(true);
+    expect(matchesProtectedPath("src/ab.js", ["src/?.js"])).toBe(false);
+    expect(matchesProtectedPath("tests/keep.js", ["tests/**/keep.js"])).toBe(true);
+    expect(matchesProtectedPath("tests/nested/keep.js", ["tests/**/keep.js"])).toBe(true);
+    expect(matchesProtectedPath("package.json", ["package.json"])).toBe(true);
+    expect(matchesProtectedPath("app/index.js", ["tests/**", "**/*.test.*", "package.json"])).toBe(false);
   });
 });

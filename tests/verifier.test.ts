@@ -3,11 +3,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FixOutcome } from "../src/agents/fixer";
-import { verifyTask, waitForGate } from "../src/agents/verifier";
+import { resumeSonarVerification, verifyTask, waitForGate } from "../src/agents/verifier";
 import { RunLogger } from "../src/lib/log";
 import { getQualityGate } from "../src/lib/sonar";
 import { createTask } from "../src/lib/state";
-import type { CandidateRecord, CrewConfig, DependencyTask } from "../src/types";
+import type { CandidateRecord, CrewConfig, DependencyTask, VerificationResult } from "../src/types";
 import {
   BASE_SONAR,
   cleanupDirs,
@@ -567,5 +567,164 @@ describe("verifier", () => {
     expect(
       server.requests.some((req) => req.url.pathname === "/api/qualitygates/project_status"),
     ).toBe(false);
+  });
+
+  it("resumes a saved CE task by polling analysis and gate without rescanning, and rejects invalid saved state", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-resume");
+    const server = await startSonarServer({
+      projectKey: "nightcoke",
+      analysisId: "analysis-resumed",
+    });
+    servers.push(server);
+    const scanner = await writeScannerWithReport(setup.root);
+    const config = withSonar(setup.root, server, { scannerCommand: scanner });
+    const task = makeTask("repair");
+    const fix = await makeFix(setup.worktree, setup.candidate, { task });
+    const saved: VerificationResult = {
+      testsPassed: true,
+      qualityGatePassed: false,
+      qualityGateStatus: "PENDING",
+      testCommand: config.testCommand,
+      summary: "waiting for analysis",
+      issues: [],
+      candidateSha: setup.candidateSha,
+      candidateRef: setup.candidate.candidateRef,
+      projectKey: "nightcoke",
+      ceTaskId: "ce-resumed",
+    };
+
+    const resumed = await resumeSonarVerification(task, fix, config, logger, saved);
+    expect(resumed).toMatchObject({
+      testsPassed: true,
+      qualityGatePassed: true,
+      qualityGateStatus: "OK",
+      analysisId: "analysis-resumed",
+      ceTaskId: "ce-resumed",
+      candidateSha: setup.candidateSha,
+    });
+    const ce = server.requests.find((req) => req.url.pathname === "/api/ce/task");
+    expect(ce?.url.searchParams.get("id")).toBe("ce-resumed");
+    const gate = server.requests.find(
+      (req) => req.url.pathname === "/api/qualitygates/project_status",
+    );
+    expect(gate?.url.searchParams.get("analysisId")).toBe("analysis-resumed");
+    const events = await readFile(join(setup.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("verifier.analysis");
+    expect(events).not.toContain("verifier.scan");
+
+    const missingCe = await resumeSonarVerification(
+      task,
+      fix,
+      config,
+      logger,
+      { ...saved, ceTaskId: undefined },
+    );
+    expect(missingCe.qualityGatePassed).toBe(false);
+    expect(missingCe.qualityGateStatus).toContain("no compute-engine task ID");
+
+    const noCandidate = await resumeSonarVerification(
+      makeTask(),
+      { ...fix, candidate: undefined },
+      config,
+      logger,
+      { ...saved, candidateSha: undefined },
+    );
+    expect(noCandidate.qualityGateStatus).toContain("no candidate commit");
+
+    const drifted = await resumeSonarVerification(
+      task,
+      { ...fix, candidate: { ...setup.candidate, candidateSha: "deadbeef".repeat(5) } },
+      config,
+      logger,
+      saved,
+    );
+    expect(drifted.qualityGateStatus).toContain("does not match");
+
+    const wrongProject = await resumeSonarVerification(
+      task,
+      fix,
+      config,
+      logger,
+      { ...saved, projectKey: "another-project" },
+    );
+    expect(wrongProject.qualityGateStatus).toContain("belongs to another-project");
+  });
+
+  it("fails closed when verification has no candidate, CE fails, CE lacks analysisId, or the gate HTTP fails", async () => {
+    const setup = await setupCandidate();
+    const logger = new RunLogger(join(setup.root, "runs"), "run-http");
+    const fix = await makeFix(setup.worktree, setup.candidate);
+    const config = withSonar(setup.root, await startGateServer(() => ({ status: 200, body: {} })), {
+      scannerCommand: await writeScannerWithReport(setup.root),
+    });
+    servers.push(
+      (await startGateServer(() => ({ status: 500, body: { error: "down" } }))),
+    );
+    const noCandidate = await verifyTask(
+      makeTask(),
+      { ...fix, candidate: undefined },
+      config,
+      logger,
+    );
+    expect(noCandidate.qualityGatePassed).toBe(false);
+    expect(noCandidate.qualityGateStatus).toContain("no candidate commit");
+
+    const ceFailure = await startGateServer(() => ({ status: 500, body: { error: "down" } }));
+    servers.push(ceFailure);
+    const ceFailureConfig = withSonar(setup.root, ceFailure, {
+      scannerCommand: await writeScannerWithReport(setup.root, { fileName: "scanner-ce-fail.cjs" }),
+    });
+    const failedTask = await verifyTask(
+      makeTask(),
+      fix,
+      ceFailureConfig,
+      logger,
+    );
+    expect(failedTask.qualityGatePassed).toBe(false);
+    expect(failedTask.qualityGateStatus).toContain("CE task request failed: HTTP 500");
+
+    const ceMissingId = await startGateServer((url) =>
+      url.pathname === "/api/ce/task"
+        ? {
+            status: 200,
+            body: { task: { id: "ce-no-id", status: "SUCCESS", componentKey: "nightcoke" } },
+          }
+        : { status: 200, body: { projectStatus: { status: "OK", conditions: [] } } },
+    );
+    servers.push(ceMissingId);
+    const missingIdConfig = withSonar(setup.root, ceMissingId, {
+      scannerCommand: await writeScannerWithReport(setup.root, {
+        fileName: "scanner-no-id.cjs",
+        ceTaskId: "ce-no-id",
+      }),
+    });
+    const missingId = await verifyTask(makeTask(), fix, missingIdConfig, logger);
+    expect(missingId.qualityGatePassed).toBe(false);
+    expect(missingId.qualityGateStatus).toContain("without an analysisId");
+    expect(
+      ceMissingId.requests.some((req) => req.url.pathname === "/api/qualitygates/project_status"),
+    ).toBe(false);
+
+    const gateFailure = await startGateServer((url) =>
+      url.pathname === "/api/ce/task"
+        ? {
+            status: 200,
+            body: {
+              task: { id: "ce-gate-fail", status: "SUCCESS", analysisId: "analysis-gate-fail", componentKey: "nightcoke" },
+            },
+          }
+        : { status: 503, body: { error: "maintenance" } },
+    );
+    servers.push(gateFailure);
+    const gateFailureConfig = withSonar(setup.root, gateFailure, {
+      scannerCommand: await writeScannerWithReport(setup.root, {
+        fileName: "scanner-gate-fail.cjs",
+        ceTaskId: "ce-gate-fail",
+      }),
+    });
+    const gateFailed = await verifyTask(makeTask(), fix, gateFailureConfig, logger);
+    expect(gateFailed.qualityGatePassed).toBe(false);
+    expect(gateFailed.qualityGateStatus).toContain("quality gate request failed: HTTP 503");
   });
 });

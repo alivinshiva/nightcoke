@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { doctor, doctorChecks, helpText, main, reset, status } from "../src/cli";
-import { createState, createTask, saveState, statePath } from "../src/lib/state";
+import { createRepairTask, createState, createTask, saveState, statePath } from "../src/lib/state";
 import {
   cleanupDirs,
   configFor,
@@ -272,5 +272,175 @@ describe("CLI dispatcher", () => {
     const report = await readFile(join(project.root, "runs", "morning-report.md"), "utf8");
     expect(report).toContain("No dependency tasks were discovered.");
     expect(log.mock.calls.flat().join("\n")).toContain("Wrote ");
+  });
+
+  it("requeues handoffs and reports invalid requeue arguments", async () => {
+    const project = await makeCliProject();
+    const state = createState(project.app);
+    const repair = createRepairTask({
+      checkCommand: "npm test",
+      baseSha: "abcdef1234567",
+      repair: {
+        checkCommand: "npm test",
+        baseSha: "abcdef1234567",
+        exitCode: 1,
+        timedOut: true,
+        excerpt: "timed out",
+        summary: "timed out",
+        failedStep: "acceptance check",
+        suggestedNextStep: "fix",
+        confirmedAt: new Date().toISOString(),
+      },
+    });
+    repair.status = "needs_attention";
+    repair.handoff = {
+      reason: "timed out",
+      failedStep: "acceptance check",
+      command: "npm test",
+      exitCode: 1,
+      excerpt: "timed out",
+      candidateSha: "1234567abcdef",
+      branch: "nightcoke-candidates/repair",
+      worktree: "/tmp/retained-worktree",
+      nextAction: "requeue",
+      createdAt: new Date().toISOString(),
+    };
+    const pending = createTask({
+      name: "ms",
+      current: "2.1.2",
+      wanted: "2.1.3",
+      latest: "2.1.3",
+      dependencyType: "dependencies",
+      priority: 3,
+      reason: "outdated",
+    });
+    state.tasks.push(repair, pending);
+    await saveState(project.config.runsDir, state);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    expect(await main(["requeue"], project.config)).toBe(1);
+    expect(await main(["requeue", "missing-task"], project.config)).toBe(1);
+    expect(await main(["requeue", pending.id], project.config)).toBe(1);
+    expect(await main(["requeue", repair.id], project.config)).toBe(0);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("Usage: pnpm requeue <task-id>");
+    expect(output).toContain("only needs_attention tasks can be requeued");
+    expect(output).toContain(`Requeued ${repair.id}`);
+    expect(output).toContain("/tmp/retained-worktree");
+    const saved = JSON.parse(await readFile(statePath(project.config.runsDir), "utf8")) as {
+      tasks: Array<{ id: string; status: string; attempts: number; handoff?: unknown; handoffHistory?: unknown[] }>;
+    };
+    const updated = saved.tasks.find((task) => task.id === repair.id);
+    expect(updated?.status).toBe("pending");
+    expect(updated?.attempts).toBe(0);
+    expect(updated?.handoff).toBeUndefined();
+    expect(updated?.handoffHistory).toHaveLength(1);
+    expect(await readFile(join(project.config.runsDir, "events.jsonl"), "utf8")).toContain(
+      "handoff.requeued",
+    );
+
+    // Ambiguous prefix is rejected without changing either task.
+    const ambiguous = createState(project.app);
+    const a = createRepairTask({
+      checkCommand: "npm test",
+      baseSha: "abcdef1234567",
+      repair: {
+        checkCommand: "npm test",
+        baseSha: "abcdef1234567",
+        exitCode: 1,
+        timedOut: false,
+        excerpt: "failed",
+        summary: "failed",
+        failedStep: "acceptance check",
+        suggestedNextStep: "fix",
+        confirmedAt: new Date().toISOString(),
+      },
+    });
+    const b = { ...a, id: `${a.id}-extra` };
+    a.id = `${a.id}-one`;
+    a.status = "needs_attention";
+    b.status = "needs_attention";
+    ambiguous.tasks.push(a, b);
+    await saveState(project.config.runsDir, ambiguous);
+    expect(await main(["requeue", "repair-"], project.config)).toBe(1);
+    expect(log.mock.calls.flat().join("\n")).toContain("matches multiple tasks");
+  });
+
+  it("prints handoff, timed-out repair, and analysis evidence in status", async () => {
+    const root = await tempDir("nightcoke-cli-status-handoff-");
+    const config = configFor(root);
+    const state = createState("/tmp/target");
+    const task = createRepairTask({
+      checkCommand: "npm test",
+      baseSha: "abcdef1234567",
+      repair: {
+        checkCommand: "npm test",
+        baseSha: "abcdef1234567",
+        exitCode: 1,
+        timedOut: true,
+        excerpt: "timeout",
+        summary: "timed out",
+        failedStep: "acceptance check",
+        suggestedNextStep: "fix",
+        confirmedAt: new Date().toISOString(),
+      },
+    });
+    task.status = "needs_attention";
+    task.handoff = {
+      reason: "timed out",
+      failedStep: "acceptance check",
+      command: "npm test",
+      exitCode: 1,
+      excerpt: "multi\nline output",
+      branch: "nightcoke-candidates/repair",
+      worktree: "/tmp/worktree",
+      candidateSha: "1234567abcdef",
+      nextAction: "requeue after inspection",
+      createdAt: new Date().toISOString(),
+    };
+    task.verification = {
+      testsPassed: true,
+      qualityGatePassed: true,
+      qualityGateStatus: "OK",
+      testCommand: "npm test",
+      summary: "verified",
+      issues: [],
+      candidateSha: "1234567abcdef",
+      candidateRef: "nightcoke-candidates/repair",
+      projectKey: "nightcoke",
+      branch: "nightcoke/repair",
+      analysisId: "analysis-1",
+    };
+    state.tasks.push(task);
+    await saveState(config.runsDir, state);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await status(config);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("handoff:");
+    expect(output).toContain("exit=1");
+    expect(output).toContain("branch=nightcoke-candidates/repair");
+    expect(output).toContain("excerpt: multi line output");
+    expect(output).toContain("next: requeue after inspection");
+    expect(output).toContain("verification: candidate=1234567abcdef analysis=analysis-1 gate=OK");
+    expect(output).toContain("(timed out)");
+  });
+
+  it("prints handoff details when a repair needs attention", async () => {
+    const project = await makeCliProject();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const config = {
+      ...project.config,
+      repairCheckCommand: `${process.execPath} -e "process.exit(1)"`,
+      maxAttempts: 1,
+    };
+    await withEnv(
+      { PATH: `${project.bin}:${process.env.PATH ?? ""}`, NIGHTCOKE_MODELS: "" },
+      async () => {
+        expect(await main(["repair"], config)).toBe(0);
+      },
+    );
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("Repair needs attention");
+    expect(output).toContain("requeue");
   });
 });

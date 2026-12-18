@@ -210,7 +210,7 @@ async function finalizeVerification(
         command: gateFailure ? "sonar scan + quality gate" : config.testCommand,
         exitCode: null,
         excerpt: gateFailure ? verification.qualityGateStatus : verification.summary,
-        error: gateFailure ? verification.summary : verification.summary,
+        error: verification.summary,
         gateFailure,
       },
       logger,
