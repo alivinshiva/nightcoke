@@ -120,7 +120,7 @@ async function loadFromDisk(root: string): Promise<CrewProcessInfo[]> {
     return [];
   }
   const out: CrewProcessInfo[] = [];
-  for (const name of names.sort()) {
+  for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
     try {
       const raw = JSON.parse(await readFile(join(dir, name), "utf8")) as CrewProcessInfo;
       if (!raw || typeof raw.id !== "string") continue;
