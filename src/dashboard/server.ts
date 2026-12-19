@@ -9,7 +9,13 @@ import { loadState, recomputeStats, requeueTask, saveState } from "../lib/state.
 import type { CrewConfig, CrewState } from "../types.js";
 import { mergePullRequestNow } from "../orchestrator/github-watch.js";
 import { dashboardHtml } from "./ui.js";
-
+import {
+  crewProcessView,
+  startCrewProcess,
+  stopCrewProcess,
+  type CrewProcessInfo,
+  type CrewProcessRequest,
+} from "../lib/crew-process.js";
 export interface DashboardOptions {
   runsDir: string;
   port?: number;
@@ -157,6 +163,7 @@ async function runPayload(options: DashboardOptions, requestedRun: string | null
         repo: options.config.github.repo || null,
         autoMerge: (await readControl(options.config)).autoMerge,
       },
+      crew: (await crewProcessView(options.config.root)).processes,
     };
   }
   const payload: Record<string, unknown> = {
@@ -178,6 +185,7 @@ async function runPayload(options: DashboardOptions, requestedRun: string | null
         autoMerge: control.autoMerge,
         mergeMethod: options.config.github.mergeMethod,
       },
+      crew: (await crewProcessView(options.config.root)).processes,
     };
   }
   return payload;
@@ -232,6 +240,74 @@ async function handleAction(
     return;
   }
   const requestedRun = typeof body.run === "string" ? body.run : null;
+
+  if (pathname === "/api/crew/start") {
+    const mode = body.mode === "once" || body.mode === "repair" || body.mode === "shift" ? body.mode : null;
+    if (!mode) {
+      sendJson(res, 400, { error: 'mode must be "shift", "once", or "repair"' });
+      return;
+    }
+    const request: CrewProcessRequest = {
+      mode,
+      hours: typeof body.hours === "number" ? body.hours : undefined,
+      target: typeof body.target === "string" && body.target.trim() ? body.target.trim() : undefined,
+      check: typeof body.check === "string" && body.check.trim() ? body.check.trim() : undefined,
+      dryRun: body.dryRun === true,
+    };
+    if (mode === "shift") {
+      const hours = request.hours ?? config.hours;
+      if (!Number.isFinite(hours) || hours <= 0 || hours > 24) {
+        sendJson(res, 400, { error: "hours must be between 0 and 24" });
+        return;
+      }
+      request.hours = hours;
+    }
+    if (mode === "repair" && !request.check) {
+      sendJson(res, 400, { error: "repair requires a check command" });
+      return;
+    }
+    const logger = actionLogger(options);
+    let info: CrewProcessInfo;
+    try {
+      info = await startCrewProcess(config, request);
+    } catch (error) {
+      sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    await logger.event("crew.started", {
+      id: info.id,
+      mode,
+      hours: request.hours ?? null,
+      target: request.target ?? null,
+      check: request.check ?? null,
+      dryRun: request.dryRun ?? false,
+      pid: info.pid ?? null,
+    });
+    await logger.step(`Dashboard started a detached ${mode} crew (${info.id}).`, {
+      id: info.id,
+      pid: info.pid ?? null,
+    });
+    sendJson(res, 200, { ok: true, process: info });
+    return;
+  }
+
+  if (pathname === "/api/crew/stop") {
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    if (!id) {
+      sendJson(res, 400, { error: "crew process id is required" });
+      return;
+    }
+    const logger = actionLogger(options);
+    try {
+      const info = await stopCrewProcess(config.root, id);
+      await logger.event("crew.stopped", { id, status: info.status });
+      await logger.step(`Dashboard requested a graceful stop of crew ${id}.`, { id });
+      sendJson(res, 200, { ok: true, process: info });
+    } catch (error) {
+      sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
 
   if (pathname === "/api/control/auto-merge") {
     const mode = body.mode === "green" ? "green" : body.mode === "off" ? "off" : null;
@@ -329,7 +405,13 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
   const port = options.port ?? 3210;
   const token = randomBytes(32).toString("hex");
   let actualPort = port;
-  const actionPaths = new Set(["/api/control/auto-merge", "/api/requeue", "/api/merge"]);
+  const actionPaths = new Set([
+    "/api/control/auto-merge",
+    "/api/requeue",
+    "/api/merge",
+    "/api/crew/start",
+    "/api/crew/stop",
+  ]);
   const server = createServer((req, res) => {
     void (async () => {
       const method = req.method ?? "GET";
@@ -364,6 +446,15 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
       if (url.pathname === "/api/run") {
         const payload = await runPayload(options, url.searchParams.get("run"));
         sendJson(res, 200, payload);
+        return;
+      }
+      if (url.pathname === "/api/crew") {
+        if (!options.config) {
+          sendJson(res, 405, { error: "read-only dashboard" }, { allow: "POST" });
+          return;
+        }
+        const view = await crewProcessView(options.config.root, url.searchParams.get("id") ?? undefined);
+        sendJson(res, 200, view);
         return;
       }
       sendJson(res, 404, { error: "not found" });

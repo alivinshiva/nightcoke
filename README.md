@@ -101,8 +101,11 @@ pnpm dashboard
 pnpm dashboard --run-dir runs/<run-id>
 ```
 
-The dashboard binds to `127.0.0.1` only. It shows the shift summary, watched pull requests, changes to review (upgrades/repairs/Sonar/PR fixes with candidate SHA, checks, SonarQube project/branch, analysis ID, gate status/link), handoff actions, and a filterable timeline. When started with a full config it is a control room:
+The dashboard binds to `127.0.0.1` only. It shows the shift summary, watched pull requests, changes to review (upgrades/repairs/Sonar/PR fixes with candidate SHA, checks, SonarQube project/branch, analysis ID, gate status/link), handoff actions, an **issue tracer** and **dependency tracer** (pick a task to see its lifecycle timeline), and a filterable event timeline. When started with a full config it is a crew control room:
 
+- **start a detached crew** from the UI: night shift (with configurable hours), one cycle, or a repair of a specific check — each keeps running even if you close the page;
+- **stop** any running crew gracefully (it finishes the current cycle, saves state, and writes the report);
+- **watch live logs** of each detached crew process;
 - toggle **auto-merge** `off` / `green` (default `off`);
 - requeue a `needs_attention` handoff after review;
 - manually merge a PR only after re-checking conflicts, CI, and candidate-bound SonarQube verification.
@@ -196,7 +199,7 @@ src/
   agents/          Scout, Fixer, Verifier, Reporter
   lib/             state, run-dirs, env, exec, git, sonar, verification, logging
   orchestrator/    durable crew loop, repair flow, GitHub PR watcher/publishing
-  dashboard/       loopback control room server + page (read-only without config)
+  dashboard/       loopback crew control room server + page (read-only without config)
   cli.ts           CLI commands (doctor, status, once, run, repair, requeue, dashboard, report, reset)
   index.ts         process entrypoint
 tests/             unit tests for state, scout, verification, reporter, libs
@@ -215,7 +218,7 @@ runs/              append-only evidence: state, events, session log, morning rep
 | `pnpm night-shift` | Unattended run (`NIGHTCOKE_HOURS`, default 6) |
 | `pnpm repair [--check <cmd>] [--run-dir <dir>]` | One repair shift for a failing check, checkpointed and resumable |
 | `pnpm requeue <task-id>` | Requeue a `needs_attention` handoff after maintainer review |
-| `pnpm dashboard [--port <n>] [--run-dir <dir>]` | Loopback control room (read-only without config) |
+| `pnpm dashboard [--port <n>] [--run-dir <dir>]` | Loopback crew control room (read-only without config) |
 | `pnpm report` | Rebuild `runs/morning-report.md` |
 | `pnpm reset` | Archive the checkpoint and start fresh |
 | `pnpm test` / `pnpm test:coverage` | Unit tests / coverage |

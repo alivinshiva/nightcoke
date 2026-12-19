@@ -161,7 +161,7 @@ describe("interactive dashboard", () => {
     const page = await fetch(dash.url);
     expect(page.status).toBe(200);
     const html = await page.text();
-    expect(html).toContain("local control room");
+    expect(html).toContain("crew control room");
     expect(html).toContain(`<meta name="nightcoke-token" content="${dash.token}">`);
     expect(html).toContain("data-auto-merge");
     expect(html).toContain("X-NightCoke-Token");
@@ -514,5 +514,81 @@ describe("interactive dashboard edge paths", () => {
     expect(await nullBody.json()).toMatchObject({
       error: "request body must be a JSON object",
     });
+  });
+});
+
+describe("interactive dashboard crew processes", () => {
+  it("refuses crew control when read-only and validates requests when interactive", async () => {
+    const fixture = await makeFixture();
+    const readOnly = await startDashboard({ runsDir: fixture.runsDir, port: 0 });
+    dashboards.push(readOnly);
+    const denied = await fetch(`${readOnly.url}api/crew/start`, { method: "POST", body: "{}" });
+    expect(denied.status).toBe(405);
+    expect(denied.headers.get("allow")).toBe("GET");
+
+    const dash = await startInteractive(fixture.config);
+    const badMode = await post(dash, "/api/crew/start", { mode: "fly" });
+    expect(badMode.status).toBe(400);
+    expect(await badMode.json()).toMatchObject({ error: expect.stringContaining('mode must be') });
+
+    const badHours = await post(dash, "/api/crew/start", { mode: "shift", hours: 999 });
+    expect(badHours.status).toBe(400);
+    expect(await badHours.json()).toMatchObject({ error: expect.stringContaining("hours must be between 0 and 24") });
+
+    const badRepair = await post(dash, "/api/crew/start", { mode: "repair" });
+    expect(badRepair.status).toBe(400);
+    expect(await badRepair.json()).toMatchObject({ error: expect.stringContaining("repair requires a check command") });
+
+    const noId = await post(dash, "/api/crew/stop", {});
+    expect(noId.status).toBe(400);
+    expect(await noId.json()).toMatchObject({ error: expect.stringContaining("crew process id is required") });
+  });
+
+  it("starts a detached crew via the API and lists it in the run payload", async () => {
+    const fixture = await makeFixture();
+    const script = join(fixture.root, "fake-crew.mjs");
+    await writeFile(
+      script,
+      `import { appendFile } from "node:fs/promises";
+process.on("SIGTERM", () => { appendFile("fake-crew.log", "SIGTERM\\n").finally(() => process.exit(0)); });
+setInterval(() => {}, 1000);
+`,
+      "utf8",
+    );
+    const previous = process.env.NIGHTCOKE_CREW_ENTRY;
+    process.env.NIGHTCOKE_CREW_ENTRY = script;
+    try {
+      const dash = await startInteractive(fixture.config);
+      const response = await post(dash, "/api/crew/start", { mode: "once" });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        ok: boolean;
+        process: { id: string; mode: string; status: string; pid: number | null };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.process).toMatchObject({ mode: "once", status: "running" });
+      expect(body.process.pid).toBeTruthy();
+
+      // The run payload lists the crew process so the UI can render it.
+      const payload = (await (await fetch(`${dash.url}api/run`)).json()) as {
+        crew: Array<{ id: string; mode: string }>;
+      };
+      expect(payload.crew.some((proc) => proc.id === body.process.id)).toBe(true);
+
+      // The /api/crew GET endpoint returns the process list and a log.
+      const crew = (await (await fetch(`${dash.url}api/crew`)).json()) as {
+        processes: Array<{ id: string; status: string }>;
+        log: string;
+      };
+      expect(crew.processes.some((proc) => proc.id === body.process.id)).toBe(true);
+
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const stop = await post(dash, "/api/crew/stop", { id: body.process.id });
+      expect(stop.status).toBe(200);
+      const stopped = (await stop.json()) as { ok: boolean; process: { status: string } };
+      expect(stopped.process.status).toBe("stopping");
+    } finally {
+      process.env.NIGHTCOKE_CREW_ENTRY = previous;
+    }
   });
 });

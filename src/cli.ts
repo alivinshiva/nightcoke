@@ -22,7 +22,7 @@ Usage:
   pnpm night-shift            Run for NIGHTCOKE_HOURS (default 6), unattended
   pnpm repair                 Run one configured check and repair it if failing
   pnpm requeue <task-id>      Requeue a handoff task after a maintainer review
-  pnpm dashboard              Interactive loopback control room (auto-merge off by default)
+  pnpm dashboard              Interactive loopback crew control room (auto-merge off by default)
   pnpm report                 Rebuild runs/morning-report.md from state
   pnpm reset                  Archive runs/state.json and start a fresh run
 
@@ -374,7 +374,7 @@ export async function main(
         selectedRunDir: runDir,
         config,
       });
-      console.log(`NightCoke dashboard (loopback control room): ${server.url}`);
+      console.log(`NightCoke dashboard (loopback crew control room): ${server.url}`);
       return 0;
     }
     case "report": {
