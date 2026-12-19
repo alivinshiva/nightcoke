@@ -475,3 +475,44 @@ describe("interactive dashboard", () => {
     expect(events).toContain('"trigger":"manual"');
   });
 });
+
+describe("interactive dashboard edge paths", () => {
+  it("serves control metadata for an empty runs directory and rejects non-object JSON", async () => {
+    const root = await tempDir("nightcoke-dashboard-empty-");
+    const runsDir = join(root, "empty-runs");
+    const config = configFor(root, {
+      runsDir,
+      targetDir: root,
+      watchDependencies: false,
+      watchRepair: false,
+      watchSonarIssues: false,
+    });
+    const dash = await startInteractive(config);
+    const payload = (await (await fetch(`${dash.url}api/run`)).json()) as {
+      selected: null;
+      state: null;
+      control: { autoMerge: string };
+      github: { enabled: boolean; autoMerge: string; repo: null };
+    };
+    expect(payload.selected).toBeNull();
+    expect(payload.state).toBeNull();
+    expect(payload.control.autoMerge).toBe("off");
+    expect(payload.github).toMatchObject({ enabled: false, autoMerge: "off", repo: null });
+
+    const noRun = await post(dash, "/api/requeue", { task: "sonar-1" });
+    expect(noRun.status).toBe(404);
+    expect(await noRun.json()).toMatchObject({ error: "no run checkpoint found" });
+
+    const arrayBody = await post(dash, "/api/control/auto-merge", []);
+    expect(arrayBody.status).toBe(400);
+    expect(await arrayBody.json()).toMatchObject({
+      error: "request body must be a JSON object",
+    });
+
+    const nullBody = await post(dash, "/api/control/auto-merge", "null");
+    expect(nullBody.status).toBe(400);
+    expect(await nullBody.json()).toMatchObject({
+      error: "request body must be a JSON object",
+    });
+  });
+});

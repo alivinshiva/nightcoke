@@ -425,6 +425,76 @@ describe("CLI dispatcher", () => {
     expect(output).toContain("(timed out)");
   });
 
+  it("prints watched pull requests, sonar issues, PR contexts, and GitHub publish evidence", async () => {
+    const root = await tempDir("nightcoke-cli-status-watchers-");
+    const config = configFor(root);
+    const state = createState("/tmp/target");
+    const task = createTask({
+      name: "sonar:page.tsx:12",
+      current: "CODE_SMELL/MAJOR",
+      wanted: "resolved",
+      latest: "resolved",
+      dependencyType: "sonar-issue",
+      priority: 2,
+      reason: "typescript:S1: fix",
+    });
+    task.kind = "sonar";
+    task.sonarIssue = {
+      issueKey: "AX-1",
+      rule: "typescript:S1",
+      severity: "MAJOR",
+      type: "CODE_SMELL",
+      component: "proj:src/page.tsx",
+      file: "src/page.tsx",
+      line: 12,
+      message: "Fix it",
+      projectKey: "proj",
+      issueUrl: "https://sonar.example/issue/AX-1",
+    };
+    task.prContext = {
+      number: 5,
+      url: "https://github.com/owner/repo/pull/5",
+      title: "PR #5",
+      author: "alivinshiva",
+      headRef: "feature-5",
+      headSha: "abcdef1234567890",
+      baseRef: "main",
+      failedChecks: [],
+      checkState: "failure",
+    };
+    task.prNumber = 5;
+    task.prUrl = "https://github.com/owner/repo/pull/5";
+    task.publishedAt = "2026-12-19T01:00:00.000Z";
+    task.publishError = "push failed";
+    state.tasks.push(task);
+    state.pullRequests.push({
+      number: 5,
+      url: "https://github.com/owner/repo/pull/5",
+      title: "PR #5",
+      author: "alivinshiva",
+      headRef: "feature-5",
+      headSha: "abcdef1234567890",
+      baseRef: "main",
+      state: "open",
+      draft: false,
+      mergeable: true,
+      mergeableState: "clean",
+      checksState: "failure",
+      failedChecks: [],
+      mergeDecision: "blocked: failing checks",
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    });
+    await saveState(config.runsDir, state);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await status(config);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("pull requests: #5[open:blocked: failing checks]");
+    expect(output).toContain("sonar: AX-1 rule=typescript:S1 severity=MAJOR file=src/page.tsx:12");
+    expect(output).toContain("pr: #5 branch=feature-5 head=abcdef1234567890 checks=failure");
+    expect(output).toContain("github: #5 https://github.com/owner/repo/pull/5 published=2026-12-19T01:00:00.000Z publishError=push failed");
+  });
+
   it("prints handoff details when a repair needs attention", async () => {
     const project = await makeCliProject();
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);

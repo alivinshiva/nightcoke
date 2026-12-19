@@ -18,7 +18,12 @@ import {
 } from "./helpers";
 import {
   GitHubError,
+  createPullRequest,
+  fetchFailedCheckExcerpt,
+  getPullRequest,
+  getViewerLogin,
   githubRequest,
+  mergePullRequest,
   parseRemoteRepo,
   resolveGitHub,
   summarizeChecks,
@@ -85,7 +90,10 @@ interface CheckPayload {
 async function startFakeGitHub(options: {
   prs?: RawPr[];
   checks?: Record<string, CheckPayload>;
-  viewer?: string;
+  viewer?: string | null;
+  failPrDetail?: number;
+  failComments?: boolean;
+  mergeRefused?: boolean;
 } = {}) {
   const prs = new Map<number, RawPr>((options.prs ?? []).map((pr) => [pr.number, pr]));
   const checks = new Map<string, CheckPayload>(Object.entries(options.checks ?? {}));
@@ -104,6 +112,9 @@ async function startFakeGitHub(options: {
     const method = req.method;
     const path = req.url.pathname;
     if (method === "GET" && path === "/user") {
+      if (options.viewer === null) {
+        return { status: 500, body: { message: "viewer lookup failed" } };
+      }
       return { status: 200, body: { login: options.viewer ?? "alivinshiva" } };
     }
     if (method === "GET" && path === "/repos/owner/repo/pulls") {
@@ -130,6 +141,9 @@ async function startFakeGitHub(options: {
     }
     let match = path.match(/^\/repos\/owner\/repo\/pulls\/(\d+)$/);
     if (method === "GET" && match) {
+      if (Number(match[1]) === options.failPrDetail) {
+        return { status: 500, body: { message: "pr detail failed" } };
+      }
       const pr = prs.get(Number(match[1]));
       return pr ? { status: 200, body: pr } : { status: 404, body: { message: "Not Found" } };
     }
@@ -140,6 +154,9 @@ async function startFakeGitHub(options: {
       if (!pr) return { status: 404, body: { message: "Not Found" } };
       const body = JSON.parse(req.body) as Record<string, unknown>;
       fake.merges.push({ number, body });
+      if (options.mergeRefused) {
+        return { status: 200, body: { merged: false, message: "merge refused by stub" } };
+      }
       if (fake.mergeStatus !== 200) {
         return { status: fake.mergeStatus, body: { message: "merge refused", merged: false } };
       }
@@ -159,6 +176,9 @@ async function startFakeGitHub(options: {
     }
     match = path.match(/^\/repos\/owner\/repo\/issues\/(\d+)\/comments$/);
     if (method === "POST" && match) {
+      if (options.failComments) {
+        return { status: 500, body: { message: "comment failed" } };
+      }
       const body = JSON.parse(req.body) as { body: string };
       fake.comments.push({ number: Number(match[1]), body: body.body });
       return { status: 201, body: { id: fake.comments.length } };
@@ -750,6 +770,15 @@ describe("publishing verified changes and manual merge", () => {
       check_runs: [{ name: "CI", status: "completed", conclusion: "success" }],
     });
 
+    const watchedPr = fake.prs.get(41);
+    if (!watchedPr) throw new Error("missing fake PR");
+    const originalUser = watchedPr.user;
+    watchedPr.user = { login: "stranger" };
+    await expect(mergePullRequestNow(config, 41, { logger })).rejects.toThrow(
+      "not in the watched author allowlist",
+    );
+    watchedPr.user = originalUser;
+
     const state = createState(repo.app);
     const task = verifiedTask(headSha);
     state.tasks.push(task);
@@ -889,5 +918,489 @@ describe("publishing verified changes and manual merge", () => {
       candidateSha: headSha,
       analysisId: "analysis-head",
     });
+  });
+});
+
+describe("GitHub API edge cases", () => {
+  it("handles sparse payloads, non-JSON errors, empty responses, 422 recovery, and failed log fetches", async () => {
+    const api = await startApiServer((req) => {
+      const path = req.url.pathname;
+      if (req.method === "GET" && path === "/user") {
+        return { status: 200, body: {} };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/bad-json") {
+        return { status: 502, text: "upstream boom" };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/errors") {
+        return { status: 422, body: { message: "Validation Failed", errors: [{ message: "bad head" }] } };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/empty") {
+        return { status: 204 };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/blank") {
+        return { status: 200, text: "   " };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/pulls/5") {
+        return { status: 200, body: { number: 5, state: "OPEN" } };
+      }
+      if (req.method === "POST" && path === "/repos/owner/repo/pulls") {
+        const body = JSON.parse(req.body) as { head: string };
+        if (body.head === "recovered") {
+          return { status: 422, body: { message: "Validation Failed", errors: [{ message: "already open" }] } };
+        }
+        return { status: 422, body: { message: "Validation Failed" } };
+      }
+      if (req.method === "GET" && path === "/repos/owner/repo/pulls") {
+        if (req.url.searchParams.get("head") === "owner:recovered") {
+          return {
+            status: 200,
+            body: [
+              rawPr(80, "a".repeat(40), {
+                head: { ref: "recovered", sha: "a".repeat(40), repo: { full_name: "owner/repo" } },
+              }),
+            ],
+          };
+        }
+        return { status: 200, body: [] };
+      }
+      if (req.method === "PUT" && path === "/repos/owner/repo/pulls/9/merge") {
+        return { status: 200, body: { merged: false, message: "blocked by rules" } };
+      }
+      if (req.method === "GET" && path.endsWith("/logs")) {
+        if (path.includes("/500/")) return { status: 500, text: "error" };
+        return { status: 200, text: '{"message":"Not Found"}' };
+      }
+      return { status: 404, body: { message: `unhandled ${path}` } };
+    });
+    cleanups.push(() => api.close());
+    const ctx: GitHubContext = {
+      repo: "owner/repo",
+      owner: "owner",
+      name: "repo",
+      token: "token",
+      apiBase: api.url,
+      defaultBranch: "main",
+    };
+
+    await expect(getViewerLogin(ctx)).rejects.toThrow("no login");
+    const badJson = await githubRequest(ctx, "GET", "/repos/owner/repo/bad-json").catch((error) => error);
+    expect(badJson).toBeInstanceOf(GitHubError);
+    expect((badJson as GitHubError).status).toBe(502);
+    expect((badJson as GitHubError).message).toContain("upstream boom");
+    const apiErrors = await githubRequest(ctx, "GET", "/repos/owner/repo/errors").catch((error) => error);
+    expect((apiErrors as GitHubError).message).toContain("Validation Failed: bad head");
+    expect(await githubRequest(ctx, "GET", "/repos/owner/repo/empty")).toBeUndefined();
+    expect(await githubRequest(ctx, "GET", "/repos/owner/repo/blank")).toBeUndefined();
+
+    const sparse = await getPullRequest(ctx, 5);
+    expect(sparse).toMatchObject({
+      number: 5,
+      url: "",
+      title: "PR #5",
+      body: "",
+      author: "unknown",
+      headRef: "",
+      headSha: "",
+      baseRef: "main",
+      baseSha: "",
+      headRepo: "",
+      state: "open",
+      merged: false,
+      draft: false,
+      mergeable: null,
+      mergeableState: "unknown",
+    });
+
+    const recovered = await createPullRequest(ctx, {
+      head: "recovered",
+      base: "main",
+      title: "title",
+      body: "body",
+    });
+    expect(recovered.number).toBe(80);
+    await expect(
+      createPullRequest(ctx, { head: "missing", title: "title", body: "body" }),
+    ).rejects.toMatchObject({ status: 422 });
+
+    await expect(
+      mergePullRequest(ctx, 9, { sha: "b".repeat(40), method: "squash" }),
+    ).rejects.toThrow("refused to merge PR #9: blocked by rules");
+
+    const jobUrl = "https://github.com/owner/repo/actions/runs/1/job/500";
+    expect(
+      await fetchFailedCheckExcerpt(ctx, {
+        name: "CI",
+        status: "completed",
+        conclusion: "failure",
+        detailsUrl: jobUrl,
+        excerpt: "fallback excerpt",
+      }),
+    ).toBe("fallback excerpt");
+    expect(
+      await fetchFailedCheckExcerpt(ctx, {
+        name: "CI",
+        status: "completed",
+        conclusion: "failure",
+        detailsUrl: jobUrl.replace("/500", "/501"),
+      }),
+    ).toBe("");
+    expect(
+      await fetchFailedCheckExcerpt(
+        { ...ctx, apiBase: "http://127.0.0.1:1" },
+        {
+          name: "CI",
+          status: "completed",
+          conclusion: "failure",
+          detailsUrl: jobUrl.replace("/500", "/502"),
+          excerpt: "network fallback",
+        },
+      ),
+    ).toBe("network fallback");
+    await expect(
+      githubRequest({ ...ctx, apiBase: "http://127.0.0.1:1" }, "GET", "/user"),
+    ).rejects.toMatchObject({ name: "GitHubError", status: 0 });
+  });
+});
+
+describe("watcher edge paths", () => {
+  it("skips unconfigured watchers, watches viewer authors, and records lookup failures", async () => {
+    const repo = await makeRepo();
+    const logger = loggerFor(repo.root);
+    const dummyApi: ApiServer = { url: "http://127.0.0.1:1", requests: [], close: async () => {} };
+    const unconfigured = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      dummyApi,
+      { repo: "", token: "tok" },
+    );
+    const state = createState(repo.app);
+    expect(await syncPullRequests(unconfigured, state, logger)).toBe(0);
+
+    const viewerFake = await startFakeGitHub({ prs: [], viewer: "viewer-login" });
+    const viewerConfig = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      viewerFake.api,
+      { prAuthors: [] },
+    );
+    expect(await syncPullRequests(viewerConfig, createState(repo.app), logger)).toBe(0);
+
+    const failingViewer = await startFakeGitHub({ prs: [], viewer: null });
+    const failingViewerConfig = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      failingViewer.api,
+      { prAuthors: [] },
+    );
+    expect(await syncPullRequests(failingViewerConfig, createState(repo.app), logger)).toBe(0);
+
+    const missingHead = "7".repeat(40);
+    const failingDetail = await startFakeGitHub({
+      prs: [rawPr(77, missingHead)],
+      checks: { [missingHead]: { check_runs: [{ name: "CI", status: "completed", conclusion: "success" }] } },
+      failPrDetail: 77,
+    });
+    const failingDetailConfig = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      failingDetail.api,
+    );
+    expect(await syncPullRequests(failingDetailConfig, createState(repo.app), logger)).toBe(0);
+
+    const events = await readFile(join(repo.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("github.watch_skipped");
+    expect(events).toContain('"viewer":"viewer-login"');
+    expect(events).toContain("github.watch_failed");
+    expect(events).toContain("viewer lookup failed");
+    expect(events).toContain("github.pr_failed");
+    expect(events).toContain("pr detail failed");
+  });
+
+  it("records waiting, blocked, and unverified decisions and reconciles closed PRs", async () => {
+    const repo = await makeRepo();
+    const shas = {
+      waiting: "6".repeat(40),
+      pending: "5".repeat(40),
+      behind: "4".repeat(40),
+      ready: "3".repeat(40),
+      closed: "2".repeat(40),
+    };
+    const success = { check_runs: [{ name: "CI", status: "completed", conclusion: "success" }] };
+    const fake = await startFakeGitHub({
+      prs: [
+        rawPr(60, shas.waiting, { mergeable: null, mergeable_state: "unknown" }),
+        rawPr(61, shas.pending),
+        rawPr(62, shas.behind, { mergeable_state: "behind" }),
+        rawPr(63, shas.ready),
+        rawPr(88, shas.closed, { state: "closed", merged: true }),
+      ],
+      checks: {
+        [shas.waiting]: success,
+        [shas.pending]: { check_runs: [{ name: "CI", status: "in_progress", conclusion: null }] },
+        [shas.behind]: success,
+        [shas.ready]: success,
+      },
+    });
+    const config = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      fake.api,
+    );
+    const state = createState(repo.app);
+    const now = "2026-12-19T00:00:00.000Z";
+    state.pullRequests.push({
+      number: 88,
+      url: "https://github.com/owner/repo/pull/88",
+      title: "old PR",
+      author: "alivinshiva",
+      headRef: "old",
+      headSha: shas.closed,
+      baseRef: "main",
+      state: "open",
+      draft: false,
+      mergeable: true,
+      mergeableState: "clean",
+      checksState: "success",
+      failedChecks: [],
+      mergeDecision: "observed",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await syncPullRequests(config, state, loggerFor(repo.root));
+    const byNumber = Object.fromEntries(state.pullRequests.map((pr) => [pr.number, pr]));
+    expect(byNumber[60]?.mergeDecision).toBe("waiting: mergeability unknown");
+    expect(byNumber[61]?.mergeDecision).toBe("waiting: checks pending");
+    expect(byNumber[62]?.mergeDecision).toBe("blocked: branch behind base");
+    expect(byNumber[63]?.mergeDecision).toBe("ready: needs Sonar verification before merge");
+    expect(byNumber[88]).toMatchObject({ state: "merged", mergeDecision: "merged" });
+    expect(byNumber[88]?.mergedAt).toBeTruthy();
+    const events = await readFile(join(repo.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("github.pr_closed");
+  });
+
+  it("blocks failed auto-merge verification and records merge failures", async () => {
+    const repo = await makeRepo();
+    const missingHead = "9".repeat(40);
+    const goodHead = repo.baseSha;
+    const success = { check_runs: [{ name: "CI", status: "completed", conclusion: "success" }] };
+    const fake = await startFakeGitHub({
+      prs: [rawPr(64, missingHead), rawPr(65, goodHead)],
+      checks: { [missingHead]: success, [goodHead]: success },
+    });
+    fake.mergeStatus = 500;
+    const config = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      fake.api,
+    );
+    await writeControl(config, "green");
+    const state = createState(repo.app);
+    const verified = verifiedTask(goodHead);
+    state.tasks.push(verified);
+    await syncPullRequests(config, state, loggerFor(repo.root));
+    const byNumber = Object.fromEntries(state.pullRequests.map((pr) => [pr.number, pr]));
+    expect(byNumber[64]?.mergeDecision).toContain("blocked: Sonar verification error");
+    expect(byNumber[65]?.mergeDecision).toContain("blocked: merge failed");
+    const events = await readFile(join(repo.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("github.pr_verify_failed");
+    expect(events).toContain("github.pr_merge_failed");
+    expect(fake.merges).toHaveLength(1);
+  });
+
+  it("caps watched PR records at one hundred", async () => {
+    const repo = await makeRepo();
+    const headSha = "1".repeat(40);
+    const fake = await startFakeGitHub({
+      prs: [rawPr(70, headSha)],
+      checks: { [headSha]: { check_runs: [{ name: "CI", status: "completed", conclusion: "success" }] } },
+    });
+    const config = withGitHub(
+      configFor(repo.root, { targetDir: repo.app, testCommand: "true", repairCheckCommand: "true" }),
+      fake.api,
+    );
+    const state = createState(repo.app);
+    for (let i = 0; i < 100; i += 1) {
+      state.pullRequests.push({
+        number: 1000 + i,
+        url: "",
+        title: `old ${i}`,
+        author: "alivinshiva",
+        headRef: "old",
+        headSha: headSha,
+        baseRef: "main",
+        state: "open",
+        draft: false,
+        mergeable: true,
+        mergeableState: "clean",
+        checksState: "success",
+        failedChecks: [],
+        mergeDecision: "observed",
+        createdAt: `2026-12-18T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      });
+    }
+    await syncPullRequests(config, state, loggerFor(repo.root));
+    expect(state.pullRequests).toHaveLength(100);
+    expect(state.pullRequests.some((pr) => pr.number === 70)).toBe(true);
+  });
+});
+
+describe("publishing edge paths", () => {
+  it("publishes sonar, repair, and PR-shaped tasks with metadata and sweeps pending verified work", async () => {
+    const repo = await makeRepo();
+    await writeFile(join(repo.app, "index.js"), "export const value = 2;\n", "utf8");
+    await gitCommitAll(repo.root, "candidate");
+    const candidateSha = (await runProcess("git", ["rev-parse", "HEAD"], { cwd: repo.root })).stdout.trim();
+    const fake = await startFakeGitHub();
+    const config = withGitHub(configFor(repo.root, { targetDir: repo.app, maxAttempts: 2 }), fake.api);
+    const logger = loggerFor(repo.root);
+
+    const disabled = configFor(repo.root, { targetDir: repo.app });
+    const disabledOutcome = await publishVerifiedTask(disabled, verifiedTask(candidateSha), logger);
+    expect(disabledOutcome).toMatchObject({ published: false, skipped: true, reason: "disabled" });
+
+    const unconfigured = withGitHub(
+      configFor(repo.root, { targetDir: repo.app }),
+      fake.api,
+      { repo: "", token: "tok" },
+    );
+    const unconfiguredOutcome = await publishVerifiedTask(unconfigured, verifiedTask(candidateSha), logger);
+    expect(unconfiguredOutcome).toMatchObject({ published: false, skipped: true, reason: "not-configured" });
+
+    const noCandidate = verifiedTask(candidateSha);
+    delete noCandidate.candidate;
+    expect(await publishVerifiedTask(config, noCandidate, logger)).toMatchObject({
+      published: false,
+      skipped: true,
+      reason: "no-candidate",
+    });
+
+    const sonarTask = verifiedTask(candidateSha);
+    sonarTask.id = "sonar-AX-1";
+    sonarTask.name = "sonar:page.tsx:1";
+    sonarTask.kind = "sonar";
+    sonarTask.branch = "nightcoke/sonar-AX-1";
+    sonarTask.sonarIssue = {
+      issueKey: "AX-1",
+      rule: "typescript:S1",
+      severity: "MAJOR",
+      type: "CODE_SMELL",
+      component: "candidate:src/page.tsx",
+      file: "src/page.tsx",
+      line: 1,
+      message: "Fix it",
+      projectKey: "candidate",
+      issueUrl: "https://sonar.example/issues/AX-1",
+    };
+    sonarTask.verification = {
+      ...sonarTask.verification!,
+      projectKey: "candidate",
+      dashboardUrl: "https://sonar.example/dashboard?id=candidate",
+    };
+    expect(await publishVerifiedTask(config, sonarTask, logger)).toMatchObject({ published: true });
+
+    const repairTask = verifiedTask(candidateSha);
+    repairTask.id = "repair-abc12345";
+    repairTask.name = "repair-abc12345";
+    repairTask.kind = "repair";
+    repairTask.branch = "nightcoke/repair-abc12345";
+    repairTask.repair = {
+      checkCommand: "npm test",
+      baseSha: repo.baseSha,
+      exitCode: 1,
+      timedOut: false,
+      excerpt: "failed",
+      summary: "failed",
+      failedStep: "tests",
+      suggestedNextStep: "fix",
+      confirmedAt: new Date().toISOString(),
+    };
+    expect(await publishVerifiedTask(config, repairTask, logger)).toMatchObject({ published: true });
+
+    const prShapeTask = verifiedTask(candidateSha);
+    prShapeTask.id = "pr-nocontext";
+    prShapeTask.name = "PR-shaped task";
+    prShapeTask.kind = "pr";
+    prShapeTask.branch = "nightcoke/pr-nocontext";
+    expect(await publishVerifiedTask(config, prShapeTask, logger)).toMatchObject({ published: true });
+
+    expect(fake.created).toHaveLength(3);
+    expect(fake.created[0]).toMatchObject({
+      title: "fix(sonar): resolve typescript:S1 in src/page.tsx",
+    });
+    expect(String(fake.created[0]?.body)).toContain("SonarQube issue addressed");
+    expect(String(fake.created[0]?.body)).toContain("https://sonar.example/issues/AX-1");
+    expect(String(fake.created[0]?.body)).toContain("SonarQube dashboard");
+    expect(String(fake.created[1]?.body)).toContain("Failing check");
+    expect(fake.created[1]).toMatchObject({ title: "fix: repair failing check for repair-abc12345" });
+    expect(fake.created[2]).toMatchObject({ title: "fix(ci): repair failing checks for PR #?" });
+
+    const state = createState(repo.app);
+    const pendingTask = verifiedTask(candidateSha);
+    pendingTask.id = "pending-publish";
+    pendingTask.branch = "nightcoke/pending-publish";
+    state.tasks.push(pendingTask);
+    const exhaustedTask = verifiedTask(candidateSha);
+    exhaustedTask.id = "exhausted-publish";
+    exhaustedTask.branch = "nightcoke/exhausted-publish";
+    exhaustedTask.publishAttempts = 2;
+    state.tasks.push(exhaustedTask);
+    expect(await publishPendingVerified(config, state, logger)).toBe(1);
+    expect(pendingTask.publishedAt).toBeTruthy();
+    expect(exhaustedTask.publishedAt).toBeUndefined();
+    expect(fake.created).toHaveLength(4);
+  });
+
+  it("records PR push and comment failures without claiming a failed push succeeded", async () => {
+    const repo = await makeRepo();
+    await writeFile(join(repo.app, "index.js"), "export const value = 3;\n", "utf8");
+    await gitCommitAll(repo.root, "candidate");
+    const candidateSha = (await runProcess("git", ["rev-parse", "HEAD"], { cwd: repo.root })).stdout.trim();
+    const fake = await startFakeGitHub({ failComments: true });
+    const config = withGitHub(configFor(repo.root, { targetDir: repo.app }), fake.api);
+    const logger = loggerFor(repo.root);
+    const prContext = {
+      number: 12,
+      url: "https://github.com/owner/repo/pull/12",
+      title: "PR #12",
+      author: "alivinshiva",
+      headRef: "feature-comment",
+      headSha: repo.baseSha,
+      baseRef: "main",
+      headRepo: "owner/repo",
+      failedChecks: [],
+      checkState: "success",
+    };
+
+    const commentFailTask = verifiedTask(candidateSha);
+    commentFailTask.kind = "pr";
+    commentFailTask.id = "pr-comment-fail";
+    commentFailTask.name = "PR #12";
+    commentFailTask.branch = "nightcoke/pr-comment-fail";
+    commentFailTask.prContext = prContext;
+    expect(await publishVerifiedTask(config, commentFailTask, logger)).toMatchObject({ published: true });
+    const events = await readFile(join(repo.root, "runs", "events.jsonl"), "utf8");
+    expect(events).toContain("github.comment_failed");
+
+    const pushFailTask = verifiedTask("f".repeat(40));
+    pushFailTask.kind = "pr";
+    pushFailTask.id = "pr-push-fail";
+    pushFailTask.name = "PR #13";
+    pushFailTask.branch = "nightcoke/pr-push-fail";
+    pushFailTask.prContext = { ...prContext, number: 13, headRef: "feature-missing" };
+    const pushOutcome = await publishVerifiedTask(config, pushFailTask, logger);
+    expect(pushOutcome.published).toBe(false);
+    expect(pushFailTask.publishError).toContain("git push to PR branch feature-missing failed");
+
+    const badCandidate = verifiedTask("1".repeat(40));
+    badCandidate.id = "bad-candidate";
+    badCandidate.branch = "nightcoke/bad-candidate";
+    const badCandidateOutcome = await publishVerifiedTask(config, badCandidate, logger);
+    expect(badCandidateOutcome.published).toBe(false);
+    expect(badCandidate.publishError).toContain("could not prepare review branch");
+
+    await runProcess("git", ["remote", "set-url", "origin", "/nonexistent/nightcoke-missing.git"], {
+      cwd: repo.root,
+    });
+    const pushBareTask = verifiedTask(candidateSha);
+    pushBareTask.id = "push-bare-fail";
+    pushBareTask.branch = "nightcoke/push-bare-fail";
+    const pushBareOutcome = await publishVerifiedTask(config, pushBareTask, logger);
+    expect(pushBareOutcome.published).toBe(false);
+    expect(pushBareTask.publishError).toContain("git push nightcoke/push-bare-fail failed");
   });
 });
