@@ -592,3 +592,50 @@ setInterval(() => {}, 1000);
     }
   });
 });
+
+describe("redesigned crew control room UI", () => {
+  it("renders sidebar navigation, theme control, refresh speed, hour presets, expandable tasks, and sonar embeds", async () => {
+    const html = dashboardHtml({ token: "tok123", interactive: true });
+    // Sidebar layout with named views.
+    for (const view of ["overview", "crew", "prs", "handoffs", "tracers", "changes", "timeline", "report"]) {
+      expect(html).toContain(`data-view="${view}"`);
+      expect(html).toContain(`id="view-${view}"`);
+    }
+    // Theme control with light/dark palettes and localStorage persistence.
+    expect(html).toContain('id="themeToggle"');
+    expect(html).toContain(':root[data-theme="light"]');
+    expect(html).toContain('localStorage.getItem("nightcoke-theme")');
+    expect(html).toContain('document.documentElement.setAttribute("data-theme"');
+    // Refresh speed control.
+    expect(html).toContain('id="refreshSelect"');
+    expect(html).toContain('state.refreshMs = Number(refreshSelect.value)');
+    // Hour presets with a custom input.
+    expect(html).toContain('id="crewHoursPreset"');
+    expect(html).toContain('option value="24"');
+    expect(html).toContain('preset === "custom"');
+    // Expandable task rows.
+    expect(html).toContain('item-details collapsed');
+    expect(html).toContain('state.expanded[target.dataset.toggle]');
+    expect(html).toContain('data-details=');
+    // Sonar dashboard embed via iframe (no innerHTML).
+    expect(html).toContain('document.createElement("iframe")');
+    expect(html).toContain("sonar-embed");
+    expect(html).not.toContain("innerHTML");
+    // The script still parses.
+    const script = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
+    expect(() => new Function(script)).not.toThrow();
+  });
+
+  it("keeps the read-only page minimal and free of interactive controls", () => {
+    const html = dashboardHtml();
+    expect(html).toContain("read-only");
+    // No interactive control elements or launcher markup in read-only mode.
+    expect(html).not.toContain('id="themeToggle"');
+    expect(html).not.toContain('id="refreshSelect"');
+    expect(html).not.toContain("crewHoursPreset");
+    expect(html).not.toContain('id="crewStart"');
+    expect(html).not.toContain('class="nav-btn"');
+    expect(html).not.toContain('data-auto-merge="green"');
+    expect(html).not.toContain("innerHTML");
+  });
+});

@@ -12,22 +12,31 @@ import { cleanupDirs, configFor, gitCommitAll, gitInit, tempDir, writeExecutable
 const roots: string[] = [];
 
 afterEach(async () => {
+  const pidsToKill: number[] = [];
   for (const root of roots.splice(0)) {
     const view = await crewProcessView(root);
     for (const proc of view.processes) {
       if (proc.status === "running" || proc.status === "starting") {
         await stopCrewProcess(root, proc.id).catch(() => undefined);
+        if (proc.pid != null) pidsToKill.push(proc.pid);
       }
     }
-    // Wait for all processes to actually terminate before removing the tree.
-    for (let i = 0; i < 200; i += 1) {
-      const current = await crewProcessView(root);
-      const alive = current.processes.some(
-        (proc) => proc.status === "running" || proc.status === "starting",
-      );
-      if (!alive) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // Wait until every spawned pid is actually gone (not just status flags),
+  // so a still-flushing child cannot keep the temp tree busy.
+  for (let i = 0; i < 200 && pidsToKill.length > 0; i += 1) {
+    for (let j = pidsToKill.length - 1; j >= 0; j -= 1) {
+      const pid: number | undefined = pidsToKill[j];
+      if (pid === undefined) continue;
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+      if (!alive) pidsToKill.splice(j, 1);
     }
+    if (pidsToKill.length > 0) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   await cleanupDirs();
 });

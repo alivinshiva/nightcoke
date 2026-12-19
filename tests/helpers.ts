@@ -16,7 +16,21 @@ export async function tempDir(prefix: string): Promise<string> {
 
 export async function cleanupDirs(): Promise<void> {
   await Promise.all(
-    directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+    directories.splice(0).map(async (dir) => {
+      // A detached crew process may still be flushing its log while the temp
+      // tree is removed; retry briefly on ENOTEMPTY/EBUSY instead of flaking.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          await rm(dir, { recursive: true, force: true });
+          return;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOTEMPTY" && code !== "EBUSY" && code !== "ENOENT") throw error;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      await rm(dir, { recursive: true, force: true });
+    }),
   );
 }
 
