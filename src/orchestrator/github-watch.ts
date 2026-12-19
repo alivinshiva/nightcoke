@@ -318,6 +318,12 @@ export async function syncPullRequests(
       }
     }
 
+    // A PR can close/merge between the open-list fetch and the fresh detail
+    // fetch; never report a stale draft/blocked decision for it.
+    if (pr.state !== "open") {
+      decision = pr.merged ? "merged" : "closed";
+    }
+
     if (!decision && verificationApproves(verification, pr.headSha)) {
       if (setting.autoMerge === "green") {
         try {

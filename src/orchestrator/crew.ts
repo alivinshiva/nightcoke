@@ -3,6 +3,7 @@ import { ensureReviewBranch, headSha, removeWorktree, targetRepoRoot } from "../
 import { RunLogger } from "../lib/log.js";
 import { listRuns } from "../lib/run-dirs.js";
 import { fetchOpenSonarIssues } from "../lib/sonar.js";
+import { consumeRequeueRequests } from "../lib/control.js";
 import {
   createRepairTask,
   createSonarTask,
@@ -11,6 +12,7 @@ import {
   markCompleted,
   markNeedsAttention,
   recomputeStats,
+  requeueTask,
   resetInFlight,
   saveState,
 } from "../lib/state.js";
@@ -723,6 +725,32 @@ export async function runCycle(config: CrewConfig, handle: RunHandle): Promise<v
   const { state, logger } = handle;
   state.cycle += 1;
   await logger.event("cycle.started", { cycle: state.cycle, dryRun: config.dryRun });
+
+  // Apply maintainer requeue requests made from the dashboard/CLI while this
+  // long-running shift owns the in-memory state.
+  const requestedRequeues = await consumeRequeueRequests(config, state.runId);
+  if (requestedRequeues.length > 0) {
+    let changed = false;
+    for (const taskId of requestedRequeues) {
+      const task = state.tasks.find((item) => item.id === taskId);
+      if (!task || task.status !== "needs_attention") continue;
+      const previous = task.handoff;
+      requeueTask(task);
+      changed = true;
+      await logger.event("handoff.requeued", {
+        task: task.id,
+        source: "request",
+        previousReason: previous?.reason ?? null,
+        previousWorktree: previous?.worktree ?? null,
+        previousCandidate: previous?.candidateSha ?? null,
+      });
+      await logger.step(`Requeued ${task.name} after maintainer review.`, { task: task.id });
+    }
+    if (changed) {
+      recomputeStats(state);
+      await saveState(config.runsDir, state);
+    }
+  }
 
   const incoming = config.watchDependencies
     ? await scout(config, state, logger)

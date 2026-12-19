@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { readControl, writeControl } from "../lib/control.js";
+import { readControl, requestRequeue, writeControl } from "../lib/control.js";
 import { RunLogger } from "../lib/log.js";
 import { listRuns } from "../lib/run-dirs.js";
 import { loadState, recomputeStats, requeueTask, saveState } from "../lib/state.js";
@@ -352,6 +352,7 @@ async function handleAction(
     requeueTask(task);
     recomputeStats(state);
     await saveState(run.dir, state);
+    await requestRequeue(config, state.runId, task.id);
     const logger = actionLogger(options, run.dir, state.runId);
     await logger.event("handoff.requeued", {
       task: task.id,

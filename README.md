@@ -208,6 +208,19 @@ runs/              append-only evidence: state, events, session log, morning rep
 .github/workflows/ CI + SonarQube scan
 ```
 
+
+## Dynamic simulation harness
+
+To stress-test the crew against a disposable external project that keeps changing (multiple "developers" pushing main commits, opening PRs, introducing failing checks, outdated dependencies and Sonar-style issues), run:
+
+```bash
+pnpm simulate
+# or tune it:
+SIM_HOURS=6 SIM_POLL_SECONDS=60 SIM_DEV_INTERVAL_SECONDS=300 pnpm simulate
+```
+
+The harness sets up its own target repo + bare origin, local fake GitHub and SonarQube servers, a fake npm, a scripted Tirion (including deliberate failures: no-op, protected-path edits, gate failures, crashes) and a developer bot that mutates the target on jittered intervals. It exercises dependency upgrades, repair checks, Sonar issues, PR/CI repair, PR edge cases, handoffs, requeue requests, auto-merge and publish flows. Progress and the final behaviour summary are written under `SIM_ROOT` (default `/tmp/opencode/nightcoke-sim`): `sim.log`, `summary.md`, `summary.json`, plus the crew's own run directory under `runs/`.
+
 ## Commands
 
 | Command | Purpose |

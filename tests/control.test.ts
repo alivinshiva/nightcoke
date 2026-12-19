@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { controlPath, parseAutoMerge, readControl, writeControl } from "../src/lib/control";
+import { controlPath, consumeRequeueRequests, parseAutoMerge, readControl, requestRequeue, writeControl } from "../src/lib/control";
 import { loadConfig } from "../src/lib/env";
 import { cleanupDirs, configFor, tempDir, withEnv } from "./helpers";
 
@@ -94,6 +94,19 @@ describe("runtime control settings", () => {
       expect(config.github.autoMerge).toBe("off");
       expect(config.github.mergeMethod).toBe("squash");
     });
+  });
+
+  it("queues and consumes durable requeue requests for a live run", async () => {
+    const root = await tempDir("nightcoke-requeue-requests-");
+    const config = configFor(root);
+    expect(await consumeRequeueRequests(config, "run-1")).toEqual([]);
+    await requestRequeue(config, "run-1", "task-a");
+    await requestRequeue(config, "run-1", "task-b");
+    await requestRequeue(config, "run-1", "task-a");
+    expect((await consumeRequeueRequests(config, "run-1")).sort()).toEqual(["task-a", "task-b"]);
+    expect(await consumeRequeueRequests(config, "run-1")).toEqual([]);
+    expect(existsSync(join(root, ".nightcoke", "requeue-requests"))).toBe(true);
+    expect(existsSync(join(config.runsDir, "requeue-requests"))).toBe(false);
   });
 
   it("readControl honors a config default only until runtime state exists", async () => {

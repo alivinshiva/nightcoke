@@ -2,6 +2,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { fetchOpenSonarIssues, parseSonarIssues, type SonarIssue } from "../src/lib/sonar";
+import { requestRequeue } from "../src/lib/control";
+import { createState, createTask, saveState } from "../src/lib/state";
 import { runOnce } from "../src/orchestrator/crew";
 import {
   BASE_SONAR,
@@ -266,5 +268,52 @@ describe("continuous watcher integration", () => {
     const report = await readFile(join(root, "runs", "morning-report.md"), "utf8");
     expect(report).toContain("## Repairs");
     expect(report).toContain("repair-");
+  });
+});
+
+describe("live requeue request channel", () => {
+  it("consumes a durable requeue request at the start of the next cycle", async () => {
+    const root = await tempDir("nightcoke-requeue-request-");
+    const runsDir = join(root, "runs");
+    const state = createState(root);
+    state.runId = "run-live";
+    const task = createTask({
+      name: "sim-lib",
+      current: "1.0.0",
+      wanted: "2.0.0",
+      latest: "2.0.0",
+      dependencyType: "dependencies",
+      priority: 1,
+      reason: "outdated",
+    });
+    task.status = "needs_attention";
+    task.handoff = {
+      reason: "stuck",
+      failedStep: "tests",
+      nextAction: "requeue after review",
+      createdAt: new Date().toISOString(),
+    };
+    state.tasks.push(task);
+    await saveState(runsDir, state);
+    await requestRequeue({ root }, state.runId, task.id);
+
+    const config = configFor(root, {
+      runsDir,
+      targetDir: root,
+      models: [],
+      dryRun: true,
+      watchDependencies: false,
+      watchRepair: false,
+      watchSonarIssues: false,
+      maxTasks: 0,
+    });
+    const handle = await runOnce(config);
+    const updated = handle.state.tasks.find((item) => item.id === task.id);
+    expect(updated?.status).toBe("pending");
+    expect(updated?.handoff).toBeUndefined();
+    expect(updated?.handoffHistory?.[0]?.reason).toBe("stuck");
+    const events = await readFile(join(runsDir, "events.jsonl"), "utf8");
+    expect(events).toContain('"type":"handoff.requeued"');
+    expect(events).toContain('"source":"request"');
   });
 });

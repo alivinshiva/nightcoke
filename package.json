@@ -22,7 +22,8 @@
     "dashboard": "tsx src/index.ts dashboard",
     "report": "tsx src/index.ts report",
     "reset": "tsx src/index.ts reset",
-    "sonar": "npx --yes @sonar/scan"
+    "sonar": "npx --yes @sonar/scan",
+    "simulate": "node scripts/simulation/run-sim.mjs"
   },
   "dependencies": {
     "@future-agi/omega-core": "1.4.0"

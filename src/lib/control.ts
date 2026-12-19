@@ -1,5 +1,6 @@
-import { join } from "node:path";
-import { readJsonIfExists, writeJsonAtomic } from "./fsx.js";
+import { appendFile, readFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { ensureDir, readJsonIfExists, writeJsonAtomic } from "./fsx.js";
 import { nowIso } from "./time.js";
 import type { ControlSettings, CrewConfig } from "../types.js";
 
@@ -48,4 +49,52 @@ export async function writeControl(
   };
   await writeJsonAtomic(controlPath(config), settings);
   return settings;
+}
+
+function requeueRequestPath(root: string, runId: string): string {
+  const safeRunId = runId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return join(root, ".nightcoke", "requeue-requests", `${safeRunId}.jsonl`);
+}
+
+/**
+ * Queue a requeue request for a live shift. A long-running crew keeps state in
+ * memory and saves it after every step, so a direct state.json edit from the
+ * dashboard or CLI can be overwritten by the next save. The request file is a
+ * durable channel the crew consumes at the start of its next cycle.
+ */
+export async function requestRequeue(
+  config: Pick<CrewConfig, "root">,
+  runId: string,
+  taskId: string,
+): Promise<void> {
+  const path = requeueRequestPath(config.root, runId);
+  await ensureDir(dirname(path));
+  await appendFile(path, `${JSON.stringify({ taskId, requestedAt: nowIso() })}\n`, "utf8");
+}
+
+/** Read and clear any queued requeue task ids for a run. */
+export async function consumeRequeueRequests(
+  config: Pick<CrewConfig, "root">,
+  runId: string,
+): Promise<string[]> {
+  const path = requeueRequestPath(config.root, runId);
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch {
+    return [];
+  }
+  await rm(path, { force: true }).catch(() => undefined);
+  const ids: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as { taskId?: unknown };
+      if (typeof parsed.taskId === "string" && parsed.taskId) ids.push(parsed.taskId);
+    } catch {
+      // ignore malformed request lines
+    }
+  }
+  return [...new Set(ids)];
 }

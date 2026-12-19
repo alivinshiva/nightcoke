@@ -3,6 +3,7 @@ import { rename, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadConfig, parseModels } from "./lib/env.js";
+import { requestRequeue } from "./lib/control.js";
 import { runProcess } from "./lib/exec.js";
 import { RunLogger } from "./lib/log.js";
 import { listRuns } from "./lib/run-dirs.js";
@@ -249,6 +250,7 @@ async function requeue(
     requeueTask(task);
     recomputeStats(run.state);
     await saveState(run.dir, run.state);
+    await requestRequeue(config, run.state.runId, task.id);
     const logger = new RunLogger(run.dir, run.state.runId);
     await logger.event("handoff.requeued", {
       task: task.id,
