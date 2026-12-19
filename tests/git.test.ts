@@ -6,8 +6,10 @@ import {
   commitAll,
   createWorktree,
   git,
+  headSha,
   isGitRepo,
   removeWorktree,
+  targetRepoRoot,
 } from "../src/lib/git";
 import { cleanupDirs, gitCommitAll, gitInit, tempDir } from "./helpers";
 
@@ -31,6 +33,27 @@ describe("git helpers", () => {
     expect(await isGitRepo(plain)).toBe(false);
     const result = await git(["--version"], root);
     expect(result.code).toBe(0);
+  });
+
+  it("resolves the target repository root for an external nested target", async () => {
+    const root = await makeRepo();
+    const nested = join(root, "app", "src");
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(nested, "nested.txt"), "nested\n", "utf8");
+    expect(await targetRepoRoot({ root: "/some/other/nightcoke", targetDir: nested })).toBe(root);
+    expect(await targetRepoRoot({ root, targetDir: root })).toBe(root);
+  });
+
+  it("creates a worktree at an explicit base revision", async () => {
+    const root = await makeRepo();
+    const baseSha = await headSha(root);
+    await writeFile(join(root, "app", "file.txt"), "newer\n", "utf8");
+    await gitCommitAll(root, "newer main");
+    const worktree = join(root, ".nightcoke", "worktrees", "base");
+    const created = await createWorktree(root, "nightcoke/base", worktree, baseSha);
+    expect(created.result.code).toBe(0);
+    expect(await readFile(join(worktree, "app", "file.txt"), "utf8")).toBe("one\n");
+    expect(await headSha(worktree)).toBe(baseSha);
   });
 
   it("creates, reuses and resets worktrees while preserving ignored files", async () => {

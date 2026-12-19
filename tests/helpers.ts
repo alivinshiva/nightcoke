@@ -1,5 +1,5 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/lib/env.js";
@@ -106,6 +106,10 @@ export function configFor(root: string, overrides: Partial<CrewConfig> = {}): Cr
     coverageCommand: "true",
     npmBin: "npm",
     dryRun: false,
+    // Existing fixture tests exercise the dependency/repair paths only. New
+    // continuous watchers are opt-in for tests unless an override enables them.
+    watchRepair: false,
+    watchSonarIssues: false,
     ...overrides,
     sonar: { ...BASE_SONAR, ...(overrides.sonar ?? {}) },
     tirion: { ...BASE_TIRION, ...(overrides.tirion ?? {}) },
@@ -231,4 +235,80 @@ if (code === 0 && ${options.writeReport === false ? "false" : "true"}) {
 process.exit(code);`;
   await writeFile(scriptPath, content, "utf8");
   return `${process.execPath} ${scriptPath}`;
+}
+
+export interface ApiRequestLog {
+  method: string;
+  url: URL;
+  headers: IncomingHttpHeaders;
+  body: string;
+}
+
+export interface ApiResponseSpec {
+  status: number;
+  body?: unknown;
+  text?: string;
+  headers?: Record<string, string>;
+}
+
+export interface ApiServer {
+  url: string;
+  requests: ApiRequestLog[];
+  close: () => Promise<void>;
+}
+
+/** Small configurable HTTP API stub that records method, URL, headers, and body. */
+export async function startApiServer(
+  handler: (request: ApiRequestLog) => ApiResponseSpec | Promise<ApiResponseSpec>,
+): Promise<ApiServer> {
+  const requests: ApiRequestLog[] = [];
+  const server = createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const log: ApiRequestLog = {
+        method: req.method ?? "GET",
+        url: new URL(req.url ?? "/", "http://127.0.0.1"),
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      requests.push(log);
+      try {
+        const result = await handler(log);
+        const headers: Record<string, string> = { ...(result.headers ?? {}) };
+        if (result.text !== undefined) {
+          if (!headers["content-type"]) headers["content-type"] = "text/plain";
+          res.writeHead(result.status, headers);
+          res.end(result.text);
+        } else {
+          if (!headers["content-type"]) headers["content-type"] = "application/json";
+          res.writeHead(result.status, headers);
+          res.end(result.body === undefined ? "" : JSON.stringify(result.body));
+        }
+      } catch (error) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+      }
+    })();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no server address");
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolveClose, rejectClose) => {
+        server.close((error) => (error ? rejectClose(error) : resolveClose()));
+        server.closeAllConnections();
+      }),
+  };
 }

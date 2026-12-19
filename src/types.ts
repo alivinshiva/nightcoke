@@ -1,3 +1,5 @@
+import type { QualityGateCondition } from "./lib/sonar.js";
+
 export type TaskStatus =
   | "pending"
   | "fixing"
@@ -8,7 +10,7 @@ export type TaskStatus =
   | "blocked"
   | "needs_attention";
 
-export type TaskKind = "dependency" | "repair";
+export type TaskKind = "dependency" | "repair" | "sonar" | "pr";
 
 export interface CheckOutcome {
   label: string;
@@ -78,6 +80,93 @@ export interface VerificationResult {
   analysisId?: string;
   analysisStatus?: string;
   dashboardUrl?: string;
+  qualityGateConditions?: QualityGateCondition[];
+}
+
+export interface SonarIssueRecord {
+  issueKey: string;
+  rule: string;
+  severity: string;
+  type: string;
+  component: string;
+  file: string;
+  line?: number;
+  message: string;
+  projectKey: string;
+  effort?: string;
+  issueUrl?: string;
+}
+
+export interface PullRequestCheck {
+  name: string;
+  conclusion: string;
+  status: string;
+  url?: string;
+  excerpt?: string;
+}
+
+export interface PullRequestContext {
+  number: number;
+  url: string;
+  title: string;
+  author: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  headRepo?: string;
+  failedChecks: PullRequestCheck[];
+  checkState: string;
+  body?: string;
+}
+
+export interface PullRequestRecord {
+  number: number;
+  url: string;
+  title: string;
+  author: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  headRepo?: string;
+  state: string;
+  draft: boolean;
+  mergeable: boolean | null;
+  mergeableState: string;
+  checksState: string;
+  failedChecks: PullRequestCheck[];
+  verification?: VerificationResult;
+  verificationSha?: string;
+  repairTaskId?: string;
+  mergeDecision: string;
+  mergedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitHubConfig {
+  enabled: boolean;
+  repo: string;
+  token: string;
+  apiBase: string;
+  baseBranch: string;
+  watchPrs: boolean;
+  prAuthors: string[];
+  requireChecks: boolean;
+  mergeMethod: "merge" | "squash" | "rebase";
+  autoMerge: "off" | "green";
+}
+
+export interface ControlSettings {
+  autoMerge: "off" | "green";
+  updatedAt: string;
+}
+
+export interface PullRequestPublishRecord {
+  number?: number;
+  url?: string;
+  branch: string;
+  sha: string;
+  createdAt: string;
 }
 
 export interface DependencyTask {
@@ -97,10 +186,17 @@ export interface DependencyTask {
   error?: string;
   verification?: VerificationResult;
   repair?: RepairEvidence;
+  sonarIssue?: SonarIssueRecord;
+  prContext?: PullRequestContext;
   candidate?: CandidateRecord;
   candidateHistory?: CandidateRecord[];
   handoff?: HandoffRecord;
   handoffHistory?: HandoffRecord[];
+  prNumber?: number;
+  prUrl?: string;
+  publishedAt?: string;
+  publishError?: string;
+  publishAttempts?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -123,6 +219,7 @@ export interface CrewState {
   targetDir: string;
   tasks: DependencyTask[];
   completed: string[];
+  pullRequests: PullRequestRecord[];
   stats: CrewStats;
 }
 
@@ -167,6 +264,10 @@ export interface CrewConfig {
   dashboardPort: number;
   npmBin: string;
   dryRun: boolean;
+  watchDependencies: boolean;
+  watchRepair: boolean;
+  watchSonarIssues: boolean;
   sonar: SonarConfig;
   tirion: TirionConfig;
+  github: GitHubConfig;
 }

@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { readJsonIfExists, writeJsonAtomic } from "./fsx.js";
 import { nowIso } from "./time.js";
-import type { CrewState, DependencyTask, HandoffRecord, RepairEvidence } from "../types.js";
+import type {
+  CrewState,
+  DependencyTask,
+  HandoffRecord,
+  PullRequestContext,
+  RepairEvidence,
+  SonarIssueRecord,
+} from "../types.js";
 
 export function statePath(runsDir: string): string {
   return join(runsDir, "state.json");
@@ -63,6 +70,64 @@ export function createRepairTask(input: {
   };
 }
 
+const SEVERITY_ORDER: Record<string, number> = {
+  BLOCKER: 0,
+  CRITICAL: 1,
+  MAJOR: 2,
+  MINOR: 3,
+  INFO: 4,
+};
+
+export function createSonarTask(issue: SonarIssueRecord): DependencyTask {
+  const timestamp = nowIso();
+  const safeKey = issue.issueKey.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const fileLabel = issue.file.split("/").pop() || issue.file;
+  const name = `sonar:${fileLabel}${issue.line ? `:${issue.line}` : ""}`;
+  return {
+    id: `sonar-${safeKey}`,
+    kind: "sonar",
+    name,
+    current: `${issue.type}/${issue.severity}`,
+    wanted: "resolved",
+    latest: "resolved",
+    dependencyType: "sonar-issue",
+    priority: SEVERITY_ORDER[issue.severity.toUpperCase()] ?? 5,
+    status: "pending",
+    attempts: 0,
+    reason: `${issue.rule}: ${issue.message}`,
+    sonarIssue: issue,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+}
+
+export function pullRequestTaskId(context: Pick<PullRequestContext, "number" | "headSha">): string {
+  return `pr-${context.number}-${context.headSha.slice(0, 7)}`;
+}
+
+export function createPrRepairTask(context: PullRequestContext): DependencyTask {
+  const timestamp = nowIso();
+  const failedNames = context.failedChecks.map((check) => check.name).filter(Boolean);
+  return {
+    id: pullRequestTaskId(context),
+    kind: "pr",
+    name: `PR #${context.number} (${context.headRef})`,
+    current: context.headSha.slice(0, 7),
+    wanted: "checks green",
+    latest: "checks green",
+    dependencyType: "pull_request",
+    priority: 0,
+    status: "pending",
+    attempts: 0,
+    reason: `PR #${context.number} checks failed${failedNames.length ? `: ${failedNames.join(", ")}` : ""}`,
+    prContext: context,
+    prNumber: context.number,
+    prUrl: context.url,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+}
+
 export function createState(targetDir: string): CrewState {
   const timestamp = nowIso();
   return {
@@ -75,6 +140,7 @@ export function createState(targetDir: string): CrewState {
     targetDir,
     tasks: [],
     completed: [],
+    pullRequests: [],
     stats: { discovered: 0, verified: 0, failed: 0, blocked: 0, cycles: 0 },
   };
 }
@@ -84,6 +150,7 @@ export function normalizeState(raw: CrewState): CrewState {
   state.schemaVersion = 1;
   state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
   state.completed = Array.isArray(state.completed) ? state.completed : [];
+  state.pullRequests = Array.isArray(state.pullRequests) ? state.pullRequests : [];
   for (const task of state.tasks) {
     // Checkpoints created before task kinds existed are dependency updates.
     if (!task.kind) task.kind = "dependency";

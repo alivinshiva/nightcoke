@@ -1,9 +1,11 @@
 import { existsSync } from "node:fs";
-import { ensureReviewBranch, headSha, removeWorktree } from "../lib/git.js";
+import { ensureReviewBranch, headSha, removeWorktree, targetRepoRoot } from "../lib/git.js";
 import { RunLogger } from "../lib/log.js";
 import { listRuns } from "../lib/run-dirs.js";
+import { fetchOpenSonarIssues } from "../lib/sonar.js";
 import {
   createRepairTask,
+  createSonarTask,
   createState,
   loadState,
   markCompleted,
@@ -30,6 +32,7 @@ import {
 } from "../agents/repair.js";
 import { mergeTasks, scout } from "../agents/scout.js";
 import { resumeSonarVerification, verifyTask, type VerifyHooks } from "../agents/verifier.js";
+import { publishPendingVerified, publishVerifiedTask, syncPullRequests } from "./github-watch.js";
 
 export interface RunHandle {
   state: CrewState;
@@ -233,9 +236,10 @@ async function finalizeVerification(
     return;
   }
 
+  const repoRoot = await targetRepoRoot(config);
   const reviewBranch = `nightcoke/${task.id}`;
   const branchResult = await ensureReviewBranch(
-    config.root,
+    repoRoot,
     reviewBranch,
     candidate.candidateSha,
   );
@@ -275,7 +279,7 @@ async function finalizeVerification(
     gate: verification.qualityGateStatus,
   });
   await logger.step(
-    `Verified ${task.name}${task.kind === "repair" ? " (repair)" : ""}: ${verification.summary}${verification.analysisId ? ` [analysis ${verification.analysisId}]` : ""}`,
+    `Verified ${task.name}${task.kind && task.kind !== "dependency" ? ` (${task.kind})` : ""}: ${verification.summary}${verification.analysisId ? ` [analysis ${verification.analysisId}]` : ""}`,
     {
       task: task.id,
       status: task.status,
@@ -283,7 +287,36 @@ async function finalizeVerification(
       candidateSha: candidate.candidateSha,
     },
   );
-  await removeWorktree(config.root, fix.worktree);
+
+  if (config.github.enabled && !config.dryRun) {
+    const outcome = await publishVerifiedTask(config, task, logger);
+    if (!outcome.published && !outcome.skipped && task.kind === "pr") {
+      state.completed = state.completed.filter((id) => id !== task.id);
+      const handoff: HandoffRecord = {
+        reason: `verified candidate but could not update PR #${task.prContext?.number ?? "?"}: ${outcome.reason ?? "push failed"}`,
+        failedStep: "github push",
+        command: "git push",
+        branch: reviewBranch,
+        worktree: fix.worktree,
+        candidateSha: candidate.candidateSha,
+        nextAction: `Inspect the retained worktree ${fix.worktree}, fix the push/auth issue, then run "pnpm requeue ${task.id}" to retry.`,
+        createdAt: nowIso(),
+      };
+      task.handoff = handoff;
+      markNeedsAttention(task, handoff);
+      recomputeStats(state);
+      await saveState(config.runsDir, state);
+      await logger.event("handoff.created", { task: task.id, ...handoff });
+      await logger.step(`Needs attention ${task.name}: ${handoff.reason}.`, {
+        task: task.id,
+        handoff,
+      });
+      await writeMorningReport(state, config, logger);
+      return;
+    }
+    await saveState(config.runsDir, state);
+  }
+  await removeWorktree(repoRoot, fix.worktree);
   await writeMorningReport(state, config, logger);
 }
 
@@ -567,20 +600,165 @@ async function processTask(
   await finalizeVerification(config, state, task, fix, verification, logger);
 }
 
+async function discoverSonarIssueTasks(
+  config: CrewConfig,
+  state: CrewState,
+  logger: RunLogger,
+): Promise<number> {
+  if (!config.watchSonarIssues || config.dryRun || !config.sonar.token) return 0;
+  try {
+    const issues = await fetchOpenSonarIssues(config.sonar);
+    let added = 0;
+    for (const issue of issues) {
+      const task = createSonarTask(issue);
+      if (state.completed.includes(task.id) || state.tasks.some((item) => item.id === task.id)) {
+        continue;
+      }
+      state.tasks.push(task);
+      added += 1;
+      await logger.event("sonar.issue_queued", {
+        task: task.id,
+        issueKey: issue.issueKey,
+        rule: issue.rule,
+        severity: issue.severity,
+        issueType: issue.type,
+        file: issue.file,
+        line: issue.line ?? null,
+      });
+    }
+    await logger.event("sonar.watch", {
+      projectKey: config.sonar.projectKey,
+      open: issues.length,
+      queued: added,
+    });
+    if (added > 0) {
+      await logger.step(
+        `SonarQube monitor queued ${added} new issue(s) from ${issues.length} open issue(s).`,
+        { added, open: issues.length },
+      );
+    }
+    return added;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await logger.event("sonar.watch_failed", { error: message });
+    await logger.line(`SonarQube issue watch failed: ${message}`);
+    return 0;
+  }
+}
+
+async function discoverRepairBaseline(
+  config: CrewConfig,
+  state: CrewState,
+  logger: RunLogger,
+): Promise<number> {
+  if (!config.watchRepair || config.dryRun || !config.repairCheckCommand.trim()) return 0;
+  const repoRoot = await targetRepoRoot(config);
+  const baseSha = await headSha(repoRoot);
+  const checkCommand = config.repairCheckCommand;
+  const existing = state.tasks.find(
+    (task) =>
+      task.kind === "repair" &&
+      task.repair?.baseSha === baseSha &&
+      task.repair?.checkCommand === checkCommand,
+  );
+  if (existing) return 0;
+  const outcome = await runConfiguredCheck(checkCommand, config.targetDir, "acceptance check");
+  if (checkPassed(outcome)) {
+    await logger.event("repair.baseline_passed", {
+      checkCommand,
+      baseSha,
+      code: outcome.code,
+    });
+    return 0;
+  }
+  const initial = fallbackRepairTriage(outcome);
+  const repair: RepairEvidence = {
+    checkCommand,
+    baseSha,
+    exitCode: outcome.code,
+    timedOut: outcome.timedOut,
+    excerpt: outcome.excerpt,
+    summary: initial.summary,
+    failedStep: initial.failedStep,
+    suggestedNextStep: initial.suggestedNextStep,
+    confirmedAt: nowIso(),
+  };
+  const task = createRepairTask({ checkCommand, baseSha, repair });
+  state.tasks.push(task);
+  await logger.event("repair.baseline_failed", {
+    checkCommand: outcome.command,
+    baseSha,
+    exitCode: outcome.code,
+    timedOut: outcome.timedOut,
+    excerpt: outcome.excerpt,
+    task: task.id,
+  });
+  await logger.step(
+    `Baseline check failed (exit ${outcome.code}${outcome.timedOut ? ", timed out" : ""}): ${outcome.command}. Checkpointed repair task ${task.id}.`,
+    { baseSha, task: task.id },
+  );
+  const triage = await triageRepairFailure(outcome, config, logger);
+  task.repair = {
+    ...repair,
+    summary: triage.summary,
+    failedStep: triage.failedStep,
+    suggestedNextStep: triage.suggestedNextStep,
+  };
+  task.reason = `check failed (exit ${outcome.code}): ${checkCommand}`;
+  task.updatedAt = nowIso();
+  await logger.event("repair.checkpointed", {
+    task: task.id,
+    checkCommand,
+    baseSha,
+    exitCode: repair.exitCode,
+    timedOut: repair.timedOut,
+    excerpt: repair.excerpt,
+    summary: triage.summary,
+    failedStep: triage.failedStep,
+  });
+  return 1;
+}
+
 export async function runCycle(config: CrewConfig, handle: RunHandle): Promise<void> {
   const { state, logger } = handle;
   state.cycle += 1;
   await logger.event("cycle.started", { cycle: state.cycle, dryRun: config.dryRun });
 
-  const incoming = await scout(config, state, logger);
-  const added = mergeTasks(state, incoming);
+  const incoming = config.watchDependencies
+    ? await scout(config, state, logger)
+    : [];
+  let added = mergeTasks(state, incoming);
+  if (!config.dryRun) {
+    try {
+      added += await discoverRepairBaseline(config, state, logger);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await logger.event("repair.watch_failed", { error: message });
+      await logger.line(`Repair baseline watch failed: ${message}`);
+    }
+    added += await discoverSonarIssueTasks(config, state, logger);
+    if (config.github.enabled && config.github.watchPrs) {
+      try {
+        added += await syncPullRequests(config, state, logger);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await logger.event("github.watch_failed", { error: message });
+        await logger.line(`GitHub PR watch failed: ${message}`);
+      }
+    }
+  }
   recomputeStats(state);
   await saveState(config.runsDir, state);
-  await logger.step(`Cycle ${state.cycle}: discovered ${incoming.length} update(s), queued ${added} new task(s).`, {
-    discovered: incoming.length,
-    added,
-    total: state.tasks.length,
-  });
+  await logger.step(
+    `Cycle ${state.cycle}: discovered ${incoming.length} update(s), queued ${added} new task(s).`,
+    {
+      discovered: incoming.length,
+      added,
+      total: state.tasks.length,
+      sonarTasks: state.tasks.filter((task) => task.kind === "sonar").length,
+      prTasks: state.tasks.filter((task) => task.kind === "pr").length,
+    },
+  );
 
   if (config.dryRun) {
     await logger.line("Dry run: skipping Fixer and Verifier.");
@@ -611,6 +789,15 @@ export async function runCycle(config: CrewConfig, handle: RunHandle): Promise<v
     await processTask(config, state, task, logger);
   }
 
+  if (!config.dryRun && config.github.enabled) {
+    try {
+      await publishPendingVerified(config, state, logger);
+    } catch (error) {
+      await logger.event("github.publish_sweep_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   recomputeStats(state);
   await saveState(config.runsDir, state);
   await logger.event("cycle.finished", { cycle: state.cycle, stats: state.stats });
@@ -702,7 +889,7 @@ export async function runRepair(
   // Explicit --run-dir selects a checkpoint directly. Otherwise scan run
   // directories for a repair task for the same check/base that is still
   // resumable or already verified.
-  const baseSha = await headSha(config.root);
+  const baseSha = await headSha(await targetRepoRoot(config));
   if (runDir) {
     state = await loadState(runDir);
     if (

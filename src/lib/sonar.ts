@@ -124,6 +124,104 @@ export async function getQualityGateByAnalysisId(
   return parseQualityGate(await response.json());
 }
 
+export interface SonarIssue {
+  issueKey: string;
+  rule: string;
+  severity: string;
+  type: string;
+  component: string;
+  file: string;
+  line?: number;
+  message: string;
+  projectKey: string;
+  effort?: string;
+  issueUrl?: string;
+}
+
+const SEVERITY_RANK: Record<string, number> = {
+  BLOCKER: 0,
+  CRITICAL: 1,
+  MAJOR: 2,
+  MINOR: 3,
+  INFO: 4,
+};
+
+export interface IssueSearchResponse {
+  issues?: Array<Record<string, unknown>>;
+  total?: number;
+  paging?: { total?: number };
+}
+
+export function parseSonarIssues(payload: unknown, hostUrl: string): SonarIssue[] {
+  const raw = (payload as IssueSearchResponse)?.issues;
+  if (!Array.isArray(raw)) return [];
+  const issues: SonarIssue[] = [];
+  for (const item of raw) {
+    const key = typeof item.key === "string" ? item.key : "";
+    const component = typeof item.component === "string" ? item.component : "";
+    if (!key || !component) continue;
+    const colon = component.indexOf(":");
+    const projectKey = typeof item.project === "string" ? item.project : colon > 0 ? component.slice(0, colon) : component;
+    const file = colon > 0 ? component.slice(colon + 1) : component;
+    const line = typeof item.line === "number" ? item.line : undefined;
+    issues.push({
+      issueKey: key,
+      rule: typeof item.rule === "string" ? item.rule : "unknown",
+      severity: String(item.severity ?? "MAJOR").toUpperCase(),
+      type: String(item.type ?? "CODE_SMELL").toUpperCase(),
+      component,
+      file,
+      line,
+      message: typeof item.message === "string" ? item.message : "",
+      projectKey,
+      effort: typeof item.effort === "string" ? item.effort : undefined,
+      issueUrl: `${hostUrl.replace(/\/$/, "")}/project/issues?id=${encodeURIComponent(projectKey)}&issues=${encodeURIComponent(key)}&open=${encodeURIComponent(key)}`,
+    });
+  }
+  return issues.sort(
+    (a, b) =>
+      (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) ||
+      a.issueKey.localeCompare(b.issueKey),
+  );
+}
+
+/** Read open production-project issues; this is a work source, not a gate. */
+export async function fetchOpenSonarIssues(
+  config: SonarConfig,
+  projectKeyOverride?: string,
+): Promise<SonarIssue[]> {
+  if (!config.token) throw new Error("SONAR_TOKEN is not configured");
+  const projectKey = projectKeyOverride || config.projectKey;
+  const issues: SonarIssue[] = [];
+  for (let page = 1; page <= 3; page += 1) {
+    const url = new URL("/api/issues/search", config.hostUrl);
+    url.searchParams.set("componentKeys", projectKey);
+    url.searchParams.set("resolved", "false");
+    url.searchParams.set("ps", "100");
+    url.searchParams.set("p", String(page));
+    if (config.organization) url.searchParams.set("organization", config.organization);
+    const response = await fetch(url, {
+      headers: authHeaders(config),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      throw new Error(`SonarQube issue search failed: HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as IssueSearchResponse;
+    const pageIssues = parseSonarIssues(payload, config.hostUrl);
+    issues.push(...pageIssues);
+    const total = Number(payload.total ?? payload.paging?.total ?? issues.length);
+    if (issues.length >= total || pageIssues.length === 0) break;
+  }
+  return issues
+    .sort(
+      (a, b) =>
+        (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) ||
+        a.issueKey.localeCompare(b.issueKey),
+    )
+    .slice(0, 200);
+}
+
 export function reportTaskPath(worktreeRoot: string): string {
   return join(worktreeRoot, ".scannerwork", "report-task.txt");
 }

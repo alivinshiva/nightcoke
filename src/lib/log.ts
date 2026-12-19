@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ensureDir } from "./fsx.js";
 import { nowIso } from "./time.js";
 
-const SECRET_KEY = /(key|token|secret|authorization|password)/i;
+const SECRET_KEY = /(^key$|api[_-]?key|access[_-]?key|private[_-]?key|token|secret|authorization|password)/i;
 const SECRET_ENV = /(TOKEN|KEY|SECRET|PASSWORD)$/i;
 
 export function redact(value: unknown, depth = 0): unknown {
@@ -57,8 +57,8 @@ export class RunLogger {
     const line = JSON.stringify({
       ts: nowIso(),
       runId: this.runId,
-      type,
       ...(redact(data) as Record<string, unknown>),
+      type,
     });
     await appendFile(this.eventsPath, `${line}\n`, "utf8");
   }

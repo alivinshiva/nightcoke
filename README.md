@@ -1,10 +1,10 @@
 # NightCoke
 
-**An overnight dependency crew that fixes one package at a time, and refuses to merge anything until tests and SonarQube agree.**
+**An unattended repo-maintenance crew that fixes failing checks, SonarQube issues, and dependency drift — and refuses to merge anything until tests and SonarQube agree.**
 
 Built for the [WeMakeDevs Night Shift](https://www.wemakedevs.org/hackathons/nightshift) hackathon (Dec 17–23, 2026) with **Tirion**, **Omega**, and **SonarQube Cloud**.
 
-NightCoke is not a chatbot with a cron job. It is a small, durable crew:
+NightCoke is not a chatbot with a cron job. It is a small, durable crew that watches the repo continuously, not just when you remember to run a repair:
 
 ```
                  ┌──────────────────────────────────────────────┐
@@ -30,15 +30,17 @@ NightCoke is not a chatbot with a cron job. It is a small, durable crew:
 | **Scout** | Omega (`runAgent`) | Reads `npm outdated`, ranks updates by risk, and writes a durable one-package-at-a-time queue. |
 | **Fixer** | Tirion (`tirion --prompt`) | Works in an isolated git worktree, updates the manifest/lockfile, adapts code, and runs the target test suite. On a retry it receives the previous SonarQube/test failure from the task checkpoint. |
 | **Verifier** | Tests + SonarQube API | Re-runs tests, runs the Sonar scanner on the branch, polls the quality gate, and only then allows a commit. |
-| **Reporter** | Omega (`runAgent`) + deterministic renderer | Writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, honest timeline, plus an Omega-written briefing (deterministic sections stay even if models are down). |
+| **Reporter** | Omega (`runAgent`) + deterministic renderer | Writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, watched PRs, honest timeline, plus an Omega-written briefing (deterministic sections stay even if models are down). |
+| **Watchers** | Deterministic loop | Each cycle re-reads production SonarQube open issues, the configured repair check, dependency drift, and (when enabled) viewer-authored GitHub PRs, turning new work into durable tasks. |
 
-Nothing is merged to `main` by the crew. A verified change becomes a local branch named `nightcoke/<package>@<version>` for a human to review and open as a PR.
+A verified change becomes a local branch named `nightcoke/<task-id>`. With GitHub integration enabled it is also pushed and opened as a pull request. **Auto-merge is off by default**; the loopback dashboard can opt into green-only auto-merge, and every merge still requires green CI, no conflicts, and a passing SonarQube analysis bound to the exact PR head.
 
 ## Why it qualifies
 
 - **Tirion does every code change.** The Fixer is a headless Tirion worker, not a shell script.
 - **Omega runs the team.** Scout ranks the queue and Reporter writes the morning briefing through Omega's `runAgent` with model fallback; roles hand off through typed state.
 - **SonarQube is a gate, not a badge.** A change is only committed after the quality gate passes. The default gate is never weakened.
+- **The repo is the work queue.** Open SonarQube issues, failing repair checks, dependency drift, and watched PR/CI failures all become resumable tasks — one long-running `pnpm night-shift` keeps watching and acting.
 - **Durable by design.** State is written atomically after every step, with append-only JSONL evidence.
 - **Pull-the-plug safe.** Kill the process mid-task; the next start resets in-flight work to `pending`, skips verified work, and retries safely.
 
@@ -90,7 +92,7 @@ pnpm requeue <task-id>
 
 Each `pnpm repair` invocation writes its own run directory under `<NIGHTCOKE_RUNS_DIR>/<run-id>/` (`state.json`, `events.jsonl`, `session.log`, `morning-report.md`). The original single-directory layout (`runs/state.json`, as committed in this repo's 6-hour evidence) remains readable by `status`, `report`, `requeue`, and the dashboard.
 
-### Open the read-only morning dashboard
+### Open the loopback control room
 
 ```bash
 pnpm dashboard
@@ -99,7 +101,13 @@ pnpm dashboard
 pnpm dashboard --run-dir runs/<run-id>
 ```
 
-The dashboard binds to `127.0.0.1`, rejects non-`GET` requests, and polls the selected run's checkpoint, `events.jsonl`, and `morning-report.md`. It shows the shift summary, changes to review (upgrades/repairs with candidate SHA, checks, SonarQube project/branch, analysis ID, gate status/link, and handoff action), and a filterable timeline (attempts, failures, restarts, verification). Logged text is rendered with `textContent`, never as HTML.
+The dashboard binds to `127.0.0.1` only. It shows the shift summary, watched pull requests, changes to review (upgrades/repairs/Sonar/PR fixes with candidate SHA, checks, SonarQube project/branch, analysis ID, gate status/link), handoff actions, and a filterable timeline. When started with a full config it is a control room:
+
+- toggle **auto-merge** `off` / `green` (default `off`);
+- requeue a `needs_attention` handoff after review;
+- manually merge a PR only after re-checking conflicts, CI, and candidate-bound SonarQube verification.
+
+Interactive actions require the loopback `Host` and matching `Origin`, `Content-Type: application/json`, and the per-process action token embedded in the page. Request bodies are capped at 64 KB, responses are `no-store`/`nosniff`, and logged text is rendered with `textContent`, never as HTML. A dashboard started without config stays read-only for backward compatibility.
 
 ### Run the overnight shift
 
@@ -110,6 +118,20 @@ pnpm night-shift
 # or override
 pnpm night-shift --hours 6 --target fixtures/demo-app
 ```
+
+One shift keeps all watchers running: dependency drift, the configured repair check, production SonarQube issues, and watched GitHub PRs. Point `NIGHTCOKE_TARGET` at any local git checkout; worktrees stay under NightCoke's own `.nightcoke/worktrees` and the target repo's Git root is discovered with `git rev-parse --show-toplevel`.
+
+### GitHub PR / CI babysitting (opt-in)
+
+```dotenv
+NIGHTCOKE_GITHUB_ENABLED=true
+NIGHTCOKE_GITHUB_REPO=owner/repo          # optional: falls back to origin
+NIGHTCOKE_GITHUB_TOKEN=...                # optional: falls back to GITHUB_TOKEN or `gh auth token`
+NIGHTCOKE_GITHUB_PR_AUTHORS=alice,bob     # optional: defaults to the token viewer
+NIGHTCOKE_AUTO_MERGE=off                  # safe default
+```
+
+NightCoke watches open PRs from the configured authors. Failing checks become `pr` repair tasks; verified fixes are pushed back to same-repo PR head branches. Fork PRs, drafts, conflicts, pending/failing checks, and blocked/behind branches are refused rather than guessed at. Auto-merge only acts when explicitly switched to `green` in the dashboard, and still requires green checks plus an analysis-bound SonarQube pass.
 
 Keep the machine awake:
 
@@ -173,8 +195,8 @@ Expected evidence:
 src/
   agents/          Scout, Fixer, Verifier, Reporter
   lib/             state, run-dirs, env, exec, git, sonar, verification, logging
-  orchestrator/    durable crew loop + repair flow
-  dashboard/       read-only loopback morning dashboard server + page
+  orchestrator/    durable crew loop, repair flow, GitHub PR watcher/publishing
+  dashboard/       loopback control room server + page (read-only without config)
   cli.ts           CLI commands (doctor, status, once, run, repair, requeue, dashboard, report, reset)
   index.ts         process entrypoint
 tests/             unit tests for state, scout, verification, reporter, libs
@@ -193,7 +215,7 @@ runs/              append-only evidence: state, events, session log, morning rep
 | `pnpm night-shift` | Unattended run (`NIGHTCOKE_HOURS`, default 6) |
 | `pnpm repair [--check <cmd>] [--run-dir <dir>]` | One repair shift for a failing check, checkpointed and resumable |
 | `pnpm requeue <task-id>` | Requeue a `needs_attention` handoff after maintainer review |
-| `pnpm dashboard [--port <n>] [--run-dir <dir>]` | Read-only loopback morning dashboard |
+| `pnpm dashboard [--port <n>] [--run-dir <dir>]` | Loopback control room (read-only without config) |
 | `pnpm report` | Rebuild `runs/morning-report.md` |
 | `pnpm reset` | Archive the checkpoint and start fresh |
 | `pnpm test` / `pnpm test:coverage` | Unit tests / coverage |
@@ -213,6 +235,14 @@ All configuration lives in `.env` (never committed). See `.env.example` for ever
 | `NIGHTCOKE_TYPECHECK_COMMAND` | unset | Optional typecheck run after a repair candidate |
 | `NIGHTCOKE_DASHBOARD_PORT` | `3210` | Loopback port for `pnpm dashboard` |
 | `NIGHTCOKE_HOURS` | `6` | Unattended shift length |
+| `NIGHTCOKE_WATCH_DEPENDENCIES` | `true` | Watch dependency drift each cycle |
+| `NIGHTCOKE_WATCH_REPAIR` | `true` | Watch the configured repair check each cycle |
+| `NIGHTCOKE_WATCH_SONAR_ISSUES` | `true` | Turn production SonarQube open issues into tasks |
+| `NIGHTCOKE_GITHUB_ENABLED` | `false` | Opt in to GitHub PR/CI watching and publishing |
+| `NIGHTCOKE_GITHUB_REPO` | unset | `owner/repo`; falls back to the target origin |
+| `NIGHTCOKE_GITHUB_TOKEN` | unset | Token; falls back to `GITHUB_TOKEN` / `gh auth token` |
+| `NIGHTCOKE_GITHUB_PR_AUTHORS` | viewer | Comma-separated PR author allowlist |
+| `NIGHTCOKE_AUTO_MERGE` | `off` | `off` or `green`; dashboard can change runtime mode |
 | `NIGHTCOKE_POLL_SECONDS` | `300` | Idle re-scan interval |
 | `NIGHTCOKE_MAX_TASKS` | `6` | Tasks per cycle |
 | `NIGHTCOKE_MAX_ATTEMPTS` | `2` | Bounded retries per task |
@@ -236,10 +266,11 @@ Set `NIGHTCOKE_SONAR_BRANCH_ANALYSIS=false` when only the main-branch gate is av
 
 - `.env` is gitignored and chmod `600`; only `.env.example` is committed.
 - Every change happens in a separate git worktree under `.nightcoke/` (gitignored).
-- The Fixer is instructed not to commit, tag, push, or open PRs.
+- The Fixer is instructed not to commit, tag, push, or open PRs; publishing/merging is a separate, explicit GitHub step.
+- Auto-merge is off by default. Interactive dashboard actions require a loopback Host/Origin, JSON content type, and a per-process token; conflicted, red, unverified, draft, and fork PRs are refused.
 - The Verifier fails closed: no SonarQube token + required gate = task failed, not silently merged.
 - Verified candidates require fresh analysis-bound quality-gate evidence; handoffs retain their worktree until an explicit `pnpm requeue`.
-- Logs redact keys, tokens, secrets, and authorization headers.
+- Logs redact keys, tokens, secrets, and authorization headers. Runtime control state lives in gitignored `.nightcoke/control.json`.
 - No employer code, customer data, or private repositories are used.
 
 ## Built with

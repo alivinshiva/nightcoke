@@ -13,7 +13,7 @@ import { ensureRun, runForHours, runOnce, runRepair } from "./orchestrator/crew.
 import type { CrewConfig, CrewState } from "./types.js";
 
 export function helpText(): string {
-  return `NightCoke — overnight dependency + repair crew
+  return `NightCoke — unattended repo-maintenance crew
 
 Usage:
   pnpm run doctor             Check keys, tools, target, SonarQube
@@ -22,7 +22,7 @@ Usage:
   pnpm night-shift            Run for NIGHTCOKE_HOURS (default 6), unattended
   pnpm repair                 Run one configured check and repair it if failing
   pnpm requeue <task-id>      Requeue a handoff task after a maintainer review
-  pnpm dashboard              Read-only morning dashboard on 127.0.0.1
+  pnpm dashboard              Interactive loopback control room (auto-merge off by default)
   pnpm report                 Rebuild runs/morning-report.md from state
   pnpm reset                  Archive runs/state.json and start a fresh run
 
@@ -113,6 +113,19 @@ export async function doctorChecks(config: CrewConfig): Promise<DoctorCheck[]> {
 
   const state = await loadState(config.runsDir);
   checks.push({
+    name: "github",
+    ok: true,
+    detail: config.github.enabled
+      ? `${config.github.repo || "(from origin)"} · watch PRs=${config.github.watchPrs} · auto-merge reset default=${config.github.autoMerge}`
+      : "disabled (opt in with NIGHTCOKE_GITHUB_ENABLED=true)",
+  });
+  checks.push({
+    name: "watchers",
+    ok: true,
+    detail: `dependencies=${config.watchDependencies} repair=${config.watchRepair} sonar=${config.watchSonarIssues}`,
+  });
+
+  checks.push({
     name: "checkpoint",
     ok: true,
     detail: state
@@ -155,10 +168,33 @@ export async function status(config: CrewConfig): Promise<void> {
   console.log(
     `stats    discovered=${state.stats.discovered} verified=${state.stats.verified} failed=${state.stats.failed} blocked=${state.stats.blocked}`,
   );
-  for (const task of state.tasks) {
+  if (state.pullRequests.length > 0) {
     console.log(
-      `- ${task.name}${task.kind === "repair" ? " (repair)" : ""} ${task.current} -> ${task.latest} [${task.status}] attempts=${task.attempts}${task.error ? ` (${task.error})` : ""}`,
+      `pull requests: ${state.pullRequests.map((pr) => `#${pr.number}[${pr.state}:${pr.mergeDecision}]`).join(", ")}`,
     );
+  }
+  for (const task of state.tasks) {
+    const kind = task.kind && task.kind !== "dependency" ? ` (${task.kind})` : "";
+    console.log(
+      `- ${task.name}${kind} ${task.current} -> ${task.latest} [${task.status}] attempts=${task.attempts}${task.error ? ` (${task.error})` : ""}`,
+    );
+    if (task.sonarIssue) {
+      const issue = task.sonarIssue;
+      console.log(
+        `  sonar: ${issue.issueKey} rule=${issue.rule} severity=${issue.severity} file=${issue.file}${issue.line ? `:${issue.line}` : ""}`,
+      );
+    }
+    if (task.prContext) {
+      const pr = task.prContext;
+      console.log(
+        `  pr: #${pr.number} branch=${pr.headRef} head=${pr.headSha} checks=${pr.checkState}`,
+      );
+    }
+    if (task.prNumber) {
+      console.log(
+        `  github: #${task.prNumber}${task.prUrl ? ` ${task.prUrl}` : ""}${task.publishedAt ? ` published=${task.publishedAt}` : ""}${task.publishError ? ` publishError=${task.publishError}` : ""}`,
+      );
+    }
     if (task.repair) {
       console.log(
         `  repair: check=${task.repair.checkCommand} baselineExit=${task.repair.exitCode}${task.repair.timedOut ? " (timed out)" : ""} summary=${task.repair.summary}`,
@@ -242,6 +278,9 @@ function mergeOverrides(
     ...(base.sonar || extra.sonar ? { sonar: { ...base.sonar, ...extra.sonar } as CrewConfig["sonar"] } : {}),
     ...(base.tirion || extra.tirion
       ? { tirion: { ...base.tirion, ...extra.tirion } as CrewConfig["tirion"] }
+      : {}),
+    ...(base.github || extra.github
+      ? { github: { ...base.github, ...extra.github } as CrewConfig["github"] }
       : {}),
   };
 }
@@ -333,8 +372,9 @@ export async function main(
         runsDir: config.runsDir,
         port: config.dashboardPort,
         selectedRunDir: runDir,
+        config,
       });
-      console.log(`NightCoke dashboard (read-only): ${server.url}`);
+      console.log(`NightCoke dashboard (loopback control room): ${server.url}`);
       return 0;
     }
     case "report": {

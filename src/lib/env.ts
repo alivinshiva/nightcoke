@@ -99,6 +99,9 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
     dashboardPort: readNumber("NIGHTCOKE_DASHBOARD_PORT", 3210),
     npmBin: readEnv("NIGHTCOKE_NPM_BIN", "npm"),
     dryRun: readBoolean("NIGHTCOKE_DRY_RUN", false),
+    watchDependencies: readBoolean("NIGHTCOKE_WATCH_DEPENDENCIES", true),
+    watchRepair: readBoolean("NIGHTCOKE_WATCH_REPAIR", true),
+    watchSonarIssues: readBoolean("NIGHTCOKE_WATCH_SONAR_ISSUES", true),
     sonar: {
       token: readEnv("SONAR_TOKEN"),
       hostUrl: trimTrailingSlashes(readEnv("SONAR_HOST_URL", "https://sonarcloud.io")),
@@ -124,6 +127,18 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
         "nvidia/nemotron-3-ultra-550b-a55b:free",
       ),
     },
+    github: {
+      enabled: readBoolean("NIGHTCOKE_GITHUB_ENABLED", false),
+      repo: readEnv("NIGHTCOKE_GITHUB_REPO"),
+      token: readEnv("NIGHTCOKE_GITHUB_TOKEN", readEnv("GITHUB_TOKEN")),
+      apiBase: readEnv("NIGHTCOKE_GITHUB_API_URL", "https://api.github.com"),
+      baseBranch: readEnv("NIGHTCOKE_GITHUB_BASE_BRANCH"),
+      watchPrs: readBoolean("NIGHTCOKE_GITHUB_WATCH_PRS", true),
+      prAuthors: readList("NIGHTCOKE_GITHUB_PR_AUTHORS", []).map((item) => item.toLowerCase()),
+      requireChecks: readBoolean("NIGHTCOKE_GITHUB_REQUIRE_CHECKS", true),
+      mergeMethod: readMergeMethod(readEnv("NIGHTCOKE_GITHUB_MERGE_METHOD", "squash")),
+      autoMerge: readAutoMerge(readEnv("NIGHTCOKE_AUTO_MERGE", "off")),
+    },
   };
 
   return {
@@ -131,5 +146,15 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
     ...overrides,
     sonar: { ...config.sonar, ...(overrides.sonar ?? {}) },
     tirion: { ...config.tirion, ...(overrides.tirion ?? {}) },
+    github: { ...config.github, ...(overrides.github ?? {}) },
   };
+}
+
+function readAutoMerge(value: string): "off" | "green" {
+  return value.trim().toLowerCase() === "green" ? "green" : "off";
+}
+
+function readMergeMethod(value: string): "merge" | "squash" | "rebase" {
+  const normalized = value.trim().toLowerCase();
+  return normalized === "merge" || normalized === "rebase" ? normalized : "squash";
 }

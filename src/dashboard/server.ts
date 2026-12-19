@@ -1,21 +1,80 @@
-import { createServer, type Server } from "node:http";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { readControl, writeControl } from "../lib/control.js";
+import { RunLogger } from "../lib/log.js";
 import { listRuns } from "../lib/run-dirs.js";
-import { loadState } from "../lib/state.js";
+import { loadState, recomputeStats, requeueTask, saveState } from "../lib/state.js";
+import type { CrewConfig, CrewState } from "../types.js";
+import { mergePullRequestNow } from "../orchestrator/github-watch.js";
 import { dashboardHtml } from "./ui.js";
 
 export interface DashboardOptions {
   runsDir: string;
   port?: number;
   selectedRunDir?: string;
+  /** When provided, enables authenticated local actions on the dashboard. */
+  config?: CrewConfig;
 }
 
 export interface DashboardServer {
   url: string;
   port: number;
+  /** Per-process CSRF/action token; also embedded in the served page. */
+  token: string;
   server: Server;
   close: () => Promise<void>;
+}
+
+const MAX_BODY_BYTES = 64 * 1024;
+
+function securityHeaders(res: ServerResponse): void {
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("x-content-type-options", "nosniff");
+  res.setHeader("referrer-policy", "no-referrer");
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}): void {
+  securityHeaders(res);
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(JSON.stringify(payload));
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > MAX_BODY_BYTES) throw new Error("request body is too large");
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("request body must be valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function hostAllowed(value: string | undefined, allowed: string[]): boolean {
+  if (!value) return false;
+  return allowed.includes(value.toLowerCase());
+}
+
+function tokenMatches(candidate: string | undefined, expected: string): boolean {
+  if (!candidate) return false;
+  const a = Buffer.from(candidate, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 function parseJsonLine(line: string): Record<string, unknown> | null {
@@ -63,13 +122,19 @@ async function availableRuns(options: DashboardOptions) {
   return listRuns(options.runsDir);
 }
 
-async function runPayload(options: DashboardOptions, requestedRun: string | null) {
+async function resolveRun(options: DashboardOptions, requestedRun: string | null) {
   const runs = await availableRuns(options);
-  const selected =
+  return (
     (requestedRun ? runs.find((run) => run.runId === requestedRun) : null) ??
     runs.find((run) => requestedRun && basename(run.dir) === requestedRun) ??
     runs[0] ??
-    null;
+    null
+  );
+}
+
+async function runPayload(options: DashboardOptions, requestedRun: string | null) {
+  const runs = await availableRuns(options);
+  const selected = await resolveRun(options, requestedRun);
   const summaries = runs.map((run) => ({
     runId: run.runId,
     dir: run.dir,
@@ -78,53 +143,232 @@ async function runPayload(options: DashboardOptions, requestedRun: string | null
     cycle: run.state.cycle,
     stats: run.state.stats,
     tasks: run.state.tasks.length,
+    pullRequests: run.state.pullRequests.length,
     handoffs: run.state.tasks.filter((task) => task.status === "needs_attention").length,
   }));
   if (!selected) {
-    return { selected: null, runs: summaries, state: null, events: [], report: null };
+    const base = { selected: null, runs: summaries, state: null, events: [], report: null };
+    if (!options.config) return base;
+    return {
+      ...base,
+      control: await readControl(options.config),
+      github: {
+        enabled: Boolean(options.config.github.enabled),
+        repo: options.config.github.repo || null,
+        autoMerge: (await readControl(options.config)).autoMerge,
+      },
+    };
   }
-  return {
+  const payload: Record<string, unknown> = {
     selected: selected.runId,
     runs: summaries,
     state: selected.state,
     events: await readEvents(selected.dir),
     report: await readReport(selected.dir),
   };
+  if (options.config) {
+    const control = await readControl(options.config);
+    return {
+      ...payload,
+      control,
+      github: {
+        enabled: Boolean(options.config.github.enabled),
+        repo: options.config.github.repo || null,
+        baseBranch: options.config.github.baseBranch || null,
+        autoMerge: control.autoMerge,
+        mergeMethod: options.config.github.mergeMethod,
+      },
+    };
+  }
+  return payload;
+}
+
+function actionLogger(options: DashboardOptions, runDir?: string, runId?: string): RunLogger {
+  if (runDir && runId) return new RunLogger(runDir, runId);
+  const root = options.config?.root ?? resolve(options.runsDir, "..");
+  return new RunLogger(join(root, ".nightcoke", "dashboard-events"), "dashboard");
+}
+
+async function handleAction(
+  options: DashboardOptions,
+  token: string,
+  port: number,
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+): Promise<void> {
+  const config = options.config;
+  if (!config) {
+    sendJson(res, 405, { error: "read-only dashboard" }, { allow: "GET" });
+    return;
+  }
+  const hostHeader = req.headers.host?.toLowerCase();
+  const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!hostAllowed(hostHeader, allowedHosts)) {
+    sendJson(res, 403, { error: "dashboard actions require a loopback Host header" });
+    return;
+  }
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.toLowerCase() : undefined;
+  const allowedOrigins = allowedHosts.map((host) => `http://${host}`);
+  if (!origin || !allowedOrigins.includes(origin)) {
+    sendJson(res, 403, { error: "dashboard action Origin is not this loopback dashboard" });
+    return;
+  }
+  const contentType = String(req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
+  if (contentType !== "application/json") {
+    sendJson(res, 415, { error: "dashboard actions require Content-Type: application/json" });
+    return;
+  }
+  const provided = req.headers["x-nightcoke-token"];
+  if (!tokenMatches(Array.isArray(provided) ? provided[0] : provided, token)) {
+    sendJson(res, 403, { error: "invalid dashboard action token" });
+    return;
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    return;
+  }
+  const requestedRun = typeof body.run === "string" ? body.run : null;
+
+  if (pathname === "/api/control/auto-merge") {
+    const mode = body.mode === "green" ? "green" : body.mode === "off" ? "off" : null;
+    if (!mode) {
+      sendJson(res, 400, { error: 'mode must be "off" or "green"' });
+      return;
+    }
+    const control = await writeControl(config, mode);
+    const logger = actionLogger(options);
+    await logger.event("control.auto_merge", { autoMerge: control.autoMerge, source: "dashboard" });
+    await logger.step(`Dashboard set auto-merge to ${control.autoMerge}.`, { autoMerge: control.autoMerge });
+    sendJson(res, 200, { ok: true, control });
+    return;
+  }
+
+  if (pathname === "/api/requeue") {
+    const taskId = typeof body.task === "string" ? body.task.trim() : "";
+    if (!taskId) {
+      sendJson(res, 400, { error: "task id is required" });
+      return;
+    }
+    const run = await resolveRun(options, requestedRun);
+    if (!run) {
+      sendJson(res, 404, { error: "no run checkpoint found" });
+      return;
+    }
+    const state = await loadState(run.dir);
+    if (!state) {
+      sendJson(res, 404, { error: "no run checkpoint found" });
+      return;
+    }
+    const task = state.tasks.find((item) => item.id === taskId);
+    if (!task) {
+      sendJson(res, 404, { error: `task ${taskId} not found` });
+      return;
+    }
+    if (task.status !== "needs_attention") {
+      sendJson(res, 409, { error: `task ${taskId} is ${task.status}; only needs_attention tasks can be requeued` });
+      return;
+    }
+    const previous = task.handoff;
+    requeueTask(task);
+    recomputeStats(state);
+    await saveState(run.dir, state);
+    const logger = actionLogger(options, run.dir, state.runId);
+    await logger.event("handoff.requeued", {
+      task: task.id,
+      source: "dashboard",
+      previousReason: previous?.reason ?? null,
+      previousWorktree: previous?.worktree ?? null,
+      previousCandidate: previous?.candidateSha ?? null,
+    });
+    await logger.step(`Dashboard requeued ${task.name} after maintainer review.`, { task: task.id });
+    sendJson(res, 200, { ok: true, run: run.runId, task: { id: task.id, status: task.status }, state });
+    return;
+  }
+
+  if (pathname === "/api/merge") {
+    if (!config.github.enabled) {
+      sendJson(res, 409, { error: "GitHub integration is disabled (set NIGHTCOKE_GITHUB_ENABLED=true)" });
+      return;
+    }
+    const number = typeof body.pr === "number" ? body.pr : Number(body.pr);
+    if (!Number.isInteger(number) || number <= 0) {
+      sendJson(res, 400, { error: "pr must be a positive pull request number" });
+      return;
+    }
+    const run = await resolveRun(options, requestedRun);
+    let state: CrewState | undefined;
+    let runDir: string | undefined;
+    if (run) {
+      const loaded = await loadState(run.dir);
+      if (loaded) {
+        state = loaded;
+        runDir = run.dir;
+      }
+    }
+    try {
+      const result = await mergePullRequestNow(config, number, {
+        state,
+        stateDir: runDir,
+        logger: actionLogger(options, runDir, state?.runId),
+      });
+      sendJson(res, 200, { ok: true, result, state: state ?? null });
+    } catch (error) {
+      sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  sendJson(res, 404, { error: "not found" });
 }
 
 export async function startDashboard(options: DashboardOptions): Promise<DashboardServer> {
   const port = options.port ?? 3210;
+  const token = randomBytes(32).toString("hex");
+  let actualPort = port;
+  const actionPaths = new Set(["/api/control/auto-merge", "/api/requeue", "/api/merge"]);
   const server = createServer((req, res) => {
     void (async () => {
       const method = req.method ?? "GET";
-      if (method !== "GET") {
-        res.writeHead(405, { "content-type": "application/json", allow: "GET" });
-        res.end(JSON.stringify({ error: "read-only dashboard" }));
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (actionPaths.has(url.pathname)) {
+        if (method !== "POST") {
+          sendJson(res, 405, { error: "use POST for dashboard actions" }, { allow: "POST" });
+          return;
+        }
+        await handleAction(options, token, actualPort, req, res, url.pathname);
         return;
       }
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "read-only endpoint" }, { allow: "GET" });
+        return;
+      }
       if (url.pathname === "/") {
+        securityHeaders(res);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(dashboardHtml());
+        res.end(
+          options.config
+            ? dashboardHtml({ token, interactive: true })
+            : dashboardHtml(),
+        );
         return;
       }
       if (url.pathname === "/api/runs") {
         const payload = await runPayload(options, null);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ runs: payload.runs }));
+        sendJson(res, 200, { runs: payload.runs });
         return;
       }
       if (url.pathname === "/api/run") {
         const payload = await runPayload(options, url.searchParams.get("run"));
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(payload));
+        sendJson(res, 200, payload);
         return;
       }
-      res.writeHead(404, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "not found" }));
+      sendJson(res, 404, { error: "not found" });
     })().catch((error: unknown) => {
-      res.writeHead(500, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
     });
   });
 
@@ -136,11 +380,12 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     });
   });
   const address = server.address();
-  const actualPort = typeof address === "object" && address ? address.port : port;
+  actualPort = typeof address === "object" && address ? address.port : port;
   const url = `http://127.0.0.1:${actualPort}/`;
   return {
     url,
     port: actualPort,
+    token,
     server,
     close: () =>
       new Promise<void>((resolveClose, rejectClose) => {
