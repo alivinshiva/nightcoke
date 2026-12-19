@@ -29,10 +29,14 @@ const BASE_SCRIPT = `
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
   }
-  function card(label, value) {
-    var node = el("div", "card");
-    node.appendChild(el("div", "label", label));
-    node.appendChild(el("div", "value mono", value));
+  function kpi(label, value, icon, tone, view) {
+    var node = el("div", "kpi" + (tone ? " tone-" + tone : "") + (view ? " clickable" : ""));
+    if (view) node.dataset.view = view;
+    node.appendChild(el("div", "kpi-ic", icon));
+    var body = el("div", "kpi-body");
+    body.appendChild(el("div", "kpi-label", label));
+    body.appendChild(el("div", "kpi-value mono", value));
+    node.appendChild(body);
     return node;
   }
   function statusPill(status) {
@@ -68,31 +72,26 @@ const BASE_SCRIPT = `
   function taskStack(task, events) {
     return events.filter(function (ev) { return ev.task === task.id; }).slice(-60);
   }
-  function renderSummary(data) {
-    var root = document.getElementById("summary");
-    if (!root) return;
-    root.replaceChildren();
-    var st = data.state;
-    if (!st) { root.appendChild(el("div", "empty", "No run checkpoint found.")); return; }
-    var tasks = st.tasks || [];
-    var needs = tasks.filter(function (t) { return t.status === "needs_attention"; }).length;
-    var verified = tasks.filter(function (t) { return t.status === "verified"; }).length;
-    var failed = tasks.filter(function (t) { return t.status === "failed"; }).length;
-    var pending = tasks.filter(function (t) { return t.status === "pending"; }).length;
-    root.appendChild(card("Run", st.runId));
-    root.appendChild(card("Started", st.startedAt));
-    root.appendChild(card("Heartbeat", st.heartbeatAt));
-    root.appendChild(card("Target", st.targetDir));
-    root.appendChild(card("Cycle", st.cycle));
-    root.appendChild(card("Verified", verified));
-    root.appendChild(card("Failed", failed));
-    root.appendChild(card("Needs attention", needs));
-    root.appendChild(card("Queued", pending));
-    if (data.control) root.appendChild(card("Auto-merge", data.control.autoMerge));
-    if (data.github) {
-      root.appendChild(card("GitHub watch", data.github.enabled ? "enabled" : "disabled"));
-      if (data.github.repo) root.appendChild(card("GitHub repo", data.github.repo));
-    }
+  function activateView(name) {
+    if (!document.getElementById("view-" + name)) return;
+    Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (tab) {
+      tab.classList.toggle("active", tab.dataset.view === name);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll(".view"), function (sec) {
+      sec.classList.toggle("active", sec.id === "view-" + name);
+    });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (tab) {
+    tab.addEventListener("click", function () { activateView(tab.dataset.view); });
+  });
+  var glanceRoot = document.getElementById("glance");
+  if (glanceRoot) {
+    glanceRoot.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.closest) return;
+      var node = target.closest("[data-view]");
+      if (node && glanceRoot.contains(node)) activateView(node.dataset.view);
+    });
   }
   function renderPullRequests(data) {
     var root = document.getElementById("pullRequests");
@@ -233,7 +232,7 @@ const BASE_SCRIPT = `
     if (task.handoff) {
       var h = task.handoff;
       detailsBox.appendChild(el("div", "detail", "handoff reason: " + h.reason));
-      detailsBox.appendChild(el("div", "detail", "failed step: " + h.failedStep + (h.command ? " · command: " + h.command : "") + (h.exitCode !== undefined && h.exitCode !== null ? " · exit: " + h.exitCode : "")));
+      detailsBox.appendChild(el("div", "detail", "failed step: " + h.failedStep + (h.command ? " · command: " + h.command : "") + (h.exitCode !== undefined && h.exitCode !== null ? " · exit " + h.exitCode : "")));
       if (h.excerpt) detailsBox.appendChild(el("div", "detail", "excerpt: " + String(h.excerpt).slice(0, 400)));
       detailsBox.appendChild(el("div", "detail", "next action: " + h.nextAction + (h.branch ? " · branch: " + h.branch : "") + (h.worktree ? " · worktree: " + h.worktree : "")));
     }
@@ -275,6 +274,8 @@ const BASE_SCRIPT = `
     var st = data.state;
     var tasks = st && st.tasks ? st.tasks : [];
     var events = data.events || [];
+    var countEl = document.getElementById("taskCount");
+    if (countEl) countEl.textContent = tasks.length + " task(s)";
     if (!tasks.length) { root.appendChild(el("div", "empty", "No tasks yet.")); return; }
     tasks.forEach(function (task) {
       root.appendChild(renderTaskItem(task, events));
@@ -352,59 +353,64 @@ const BASE_SCRIPT = `
   function renderHome(data) {
     var st = data.state;
     var hero = document.getElementById("hero");
-    var glance = document.getElementById("glance");
-    var homeHandoffs = document.getElementById("homeHandoffs");
-    var homeReady = document.getElementById("homeReady");
-    var homeActivity = document.getElementById("homeActivity");
     if (hero) {
       hero.replaceChildren();
-      if (!st) { hero.appendChild(el("div", "empty", "No run checkpoint yet — start a crew to begin.")); }
-      else {
-        var runEl = el("div", "hero-run", st.runId);
+      var blob = el("div", "hero-blob");
+      blob.setAttribute("aria-hidden", "true");
+      hero.appendChild(blob);
+      if (!st) {
+        hero.appendChild(el("span", "chip chip-idle", "No active checkpoint"));
+        hero.appendChild(el("div", "hero-title", "Start a crew to begin"));
+        hero.appendChild(el("div", "hero-meta", "Use the crew launcher or run pnpm night-shift."));
+      } else {
+        var runningCrews = (data.crew || []).filter(function (c) { return c.status !== "stopped"; }).length;
+        var top = el("div", "hero-top");
+        top.appendChild(el("span", "chip " + (runningCrews ? "chip-run" : "chip-idle"), runningCrews ? "● Crew running" : "○ Crew idle"));
+        if (data.control) top.appendChild(el("span", "chip", "auto-merge " + data.control.autoMerge));
+        hero.appendChild(top);
+        hero.appendChild(el("div", "hero-title mono", st.runId));
         var meta = el("div", "hero-meta");
-        var metaText = "started " + (st.startedAt || "?") + " · heartbeat " + (st.heartbeatAt || "?") + " · cycle " + (st.cycle ?? "?") + " · target " + (st.targetDir || "?");
-        meta.appendChild(el("span", "", metaText));
-        if (data.control) {
-          var am = el("span", "", "auto-merge: " + data.control.autoMerge);
-          meta.appendChild(am);
-        }
-        hero.appendChild(runEl);
+        var pairs = [
+          ["cycle", String(st.cycle !== undefined && st.cycle !== null ? st.cycle : "?")],
+          ["started", st.startedAt || "?"],
+          ["heartbeat", st.heartbeatAt || "?"],
+          ["target", st.targetDir || "?"]
+        ];
+        pairs.forEach(function (pair) {
+          var item = el("div", "hero-meta-item");
+          item.appendChild(el("span", "hero-meta-k", pair[0]));
+          item.appendChild(el("span", "hero-meta-v mono", pair[1]));
+          meta.appendChild(item);
+        });
         hero.appendChild(meta);
       }
     }
+    var glance = document.getElementById("glance");
     if (glance) {
       glance.replaceChildren();
-      if (!st) { glance.appendChild(el("div", "empty", "No data yet.")); }
-      else {
+      if (!st) {
+        glance.appendChild(el("div", "empty", "No data yet."));
+      } else {
         var tasks = st.tasks || [];
         var verified = tasks.filter(function (t) { return t.status === "verified"; }).length;
         var failed = tasks.filter(function (t) { return t.status === "failed"; }).length;
         var needs = tasks.filter(function (t) { return t.status === "needs_attention"; }).length;
         var queued = tasks.filter(function (t) { return t.status === "pending"; }).length;
         var prs = st.pullRequests || [];
-        var readyPrs = prs.filter(function (p) { return p.state === "open" && String(p.mergeDecision || "").indexOf("ready") === 0; });
-        var runningCrews = (data.crew || []).filter(function (c) { return c.status !== "stopped"; }).length;
-
-        var cVerified = card("Verified", verified); cVerified.className = "card clickable tone-ok"; cVerified.dataset.view = "changes";
-        var cFailed = card("Failed", failed); cFailed.className = "card clickable " + (failed > 0 ? "tone-bad" : ""); cFailed.dataset.view = "changes";
-        var cNeeds = card("Needs a human", needs); cNeeds.className = "card clickable " + (needs > 0 ? "tone-bad" : ""); cNeeds.dataset.view = "handoffs";
-        var cQueued = card("Queued", queued); cQueued.className = "card clickable"; cQueued.dataset.view = "changes";
-        var cCrew = card("Crews running", runningCrews); cCrew.className = "card clickable " + (runningCrews > 0 ? "tone-ok" : ""); cCrew.dataset.view = "crew";
-        var cPrs = card("Open PRs", prs.filter(function (p) { return p.state === "open"; }).length); cPrs.className = "card clickable"; cPrs.dataset.view = "prs";
-        var cReady = card("Ready to merge", readyPrs.length); cReady.className = "card clickable " + (readyPrs.length > 0 ? "tone-ok" : ""); cReady.dataset.view = "prs";
-        glance.appendChild(cVerified);
-        glance.appendChild(cFailed);
-        glance.appendChild(cNeeds);
-        glance.appendChild(cQueued);
-        glance.appendChild(cCrew);
-        glance.appendChild(cPrs);
-        glance.appendChild(cReady);
-        if (data.github && data.github.repo) {
-          var cRepo = card("GitHub", data.github.repo); cRepo.className = "card clickable"; cRepo.dataset.view = "prs";
-          glance.appendChild(cRepo);
-        }
+        var openPrs = prs.filter(function (p) { return p.state === "open"; }).length;
+        var readyPrs = prs.filter(function (p) { return p.state === "open" && String(p.mergeDecision || "").indexOf("ready") === 0; }).length;
+        var activeCrews = (data.crew || []).filter(function (c) { return c.status !== "stopped"; }).length;
+        glance.appendChild(kpi("Verified", verified, "✓", "ok", "changes"));
+        glance.appendChild(kpi("Failed", failed, "✕", failed > 0 ? "bad" : "", "changes"));
+        glance.appendChild(kpi("Needs a human", needs, "⚠", needs > 0 ? "warn" : "", "handoffs"));
+        glance.appendChild(kpi("Queued", queued, "◔", "", "changes"));
+        glance.appendChild(kpi("Crews running", activeCrews, "⚙", activeCrews > 0 ? "ok" : "", interactive ? "crew" : ""));
+        glance.appendChild(kpi("Open PRs", openPrs, "⇅", "", "prs"));
+        glance.appendChild(kpi("Ready to merge", readyPrs, "⚡", readyPrs > 0 ? "ok" : "", "prs"));
+        if (data.github && data.github.repo) glance.appendChild(kpi("GitHub", data.github.repo, "◈", "", "prs"));
       }
     }
+    var homeHandoffs = document.getElementById("homeHandoffs");
     if (homeHandoffs) {
       homeHandoffs.replaceChildren();
       if (st) {
@@ -413,13 +419,14 @@ const BASE_SCRIPT = `
         handoffs.slice(0, 4).forEach(function (task) {
           var row = el("div", "home-list-item");
           row.appendChild(el("span", statusPill(task.status), "⚠"));
-          row.appendChild(el("span", "", task.name));
+          row.appendChild(el("strong", "", task.name));
           var reason = task.handoff && task.handoff.reason ? task.handoff.reason : (task.error || "");
           row.appendChild(el("span", "detail", String(reason).slice(0, 90)));
           homeHandoffs.appendChild(row);
         });
       }
     }
+    var homeReady = document.getElementById("homeReady");
     if (homeReady) {
       homeReady.replaceChildren();
       if (st) {
@@ -428,11 +435,12 @@ const BASE_SCRIPT = `
         ready.slice(0, 4).forEach(function (pr) {
           var row = el("div", "home-list-item");
           row.appendChild(el("span", "pill ok", "ready"));
-          row.appendChild(el("span", "", "#" + pr.number + " " + (pr.title || "")));
+          row.appendChild(el("strong", "", "#" + pr.number + " " + (pr.title || "")));
           homeReady.appendChild(row);
         });
       }
     }
+    var homeActivity = document.getElementById("homeActivity");
     if (homeActivity) {
       homeActivity.replaceChildren();
       var events = (data.events || []).slice(-8);
@@ -450,7 +458,6 @@ const BASE_SCRIPT = `
     var data = state.data;
     if (!data) return;
     renderHome(data);
-    renderSummary(data);
     renderPullRequests(data);
     renderHandoffs(data);
     renderTracer(data);
@@ -535,8 +542,8 @@ const BASE_SCRIPT = `
 `;
 
 /**
- * Interactive-only wiring: theme, refresh speed, sidebar nav, crew launcher,
- * auto-merge, requeue, merge, expand/collapse, tracer refresh.
+ * Interactive-only wiring: theme, refresh speed, crew launcher, auto-merge,
+ * requeue, merge, expand/collapse, tracer refresh and tab badges.
  */
 const INTERACTIVE_SCRIPT = `
   function applyTheme() {
@@ -555,22 +562,6 @@ const INTERACTIVE_SCRIPT = `
       applyTheme();
     });
   }
-
-  function activateView(name) {
-    Array.prototype.forEach.call(document.querySelectorAll(".nav-btn"), function (btn) {
-      btn.classList.toggle("active", btn.dataset.view === name);
-    });
-    Array.prototype.forEach.call(document.querySelectorAll(".content section"), function (sec) {
-      sec.classList.toggle("active", sec.id === "view-" + name);
-    });
-  }
-  Array.prototype.forEach.call(document.querySelectorAll(".nav-btn"), function (btn) {
-    btn.addEventListener("click", function () { activateView(btn.dataset.view); });
-  });
-  // Clickable home glance cards navigate to their section.
-  Array.prototype.forEach.call(document.querySelectorAll("#glance .card.clickable"), function (card) {
-    card.addEventListener("click", function () { if (card.dataset.view) activateView(card.dataset.view); });
-  });
 
   function restartRefresh() {
     if (state.timer) { clearInterval(state.timer); state.timer = null; }
@@ -632,6 +623,14 @@ const INTERACTIVE_SCRIPT = `
       card.appendChild(pre);
       root.appendChild(card);
     });
+  }
+  function setBadge(id, count, tone) {
+    var node = document.getElementById(id);
+    if (!node) return;
+    if (!count) { node.style.display = "none"; return; }
+    node.style.display = "";
+    node.textContent = String(count);
+    node.className = "tab-badge" + (tone ? " " + tone : "");
   }
 
   var crewMode = document.getElementById("crewMode");
@@ -709,12 +708,14 @@ const INTERACTIVE_SCRIPT = `
     var run = state.data && state.data.selected ? state.data.selected : null;
     postAction("/api/merge", { pr: Number(target.dataset.merge), run: run }, "Merged PR #" + target.dataset.merge + ".");
   });
-  var issueRefresh = document.getElementById("issueRefresh");
-  if (issueRefresh) {
-    issueRefresh.addEventListener("click", function () { renderTracer(state.data); });
-    document.getElementById("issueSelect").addEventListener("change", function () { if (state.data) renderTracer(state.data); });
-    document.getElementById("depSelect").addEventListener("change", function () { if (state.data) renderTracer(state.data); });
-  }
+  ["issueRefresh", "depRefresh"].forEach(function (id) {
+    var node = document.getElementById(id);
+    if (node) node.addEventListener("click", function () { renderTracer(state.data); });
+  });
+  var issueSelectEl = document.getElementById("issueSelect");
+  if (issueSelectEl) issueSelectEl.addEventListener("change", function () { if (state.data) renderTracer(state.data); });
+  var depSelectEl = document.getElementById("depSelect");
+  if (depSelectEl) depSelectEl.addEventListener("change", function () { if (state.data) renderTracer(state.data); });
   document.getElementById("filters").addEventListener("click", function (event) {
     var target = event.target;
     if (!target || !target.dataset || !target.dataset.filter) return;
@@ -724,13 +725,21 @@ const INTERACTIVE_SCRIPT = `
     });
     if (state.data) renderTimeline(state.data);
   });
-  // Interactive render hooks: crew list + auto-merge state refresh each poll.
+  // Interactive render hooks: crew list, auto-merge state, tab badges.
   var __renderInteractive = render;
   render = function () {
     __renderInteractive();
     if (state.data) {
       renderControls(state.data);
       renderCrewProcesses(state.data);
+      var st = state.data.state;
+      var tasks = st && st.tasks ? st.tasks : [];
+      var activeCrews = (state.data.crew || []).filter(function (c) { return c.status !== "stopped"; }).length;
+      var openPrs = st && st.pullRequests ? st.pullRequests.filter(function (p) { return p.state === "open"; }).length : 0;
+      setBadge("navCrew", activeCrews, "ok");
+      setBadge("navHandoffs", tasks.filter(function (t) { return t.status === "needs_attention"; }).length, "warn");
+      setBadge("navPrs", openPrs, "");
+      setBadge("navTasks", tasks.filter(function (t) { return t.status !== "verified"; }).length, "warn");
     }
   };
 `;
@@ -743,17 +752,16 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
   const modeLabel = interactive ? "crew control room" : "read-only";
 
   const launcher = interactive
-    ? `  <section id="controlsSection">
-    <div class="section-head"><h2>Crew launcher</h2><span class="muted hint">Detached — keeps running even if you close this page</span></div>
+    ? `  <section id="controlsSection" class="panel launcher-panel">
+    <div class="panel-head"><h3>Crew launcher</h3><span class="hint">Detached — keeps running even if you close this page</span></div>
     <div class="launcher">
-      <div class="launcher-row">
-        <div class="field"><label for="crewMode">Mode</label>
+      <div class="field"><label for="crewMode">Mode</label>
         <select id="crewMode">
           <option value="shift">Night shift (loop)</option>
           <option value="once">One cycle</option>
           <option value="repair">Repair a check</option>
         </select></div>
-        <div class="field" id="hoursField"><label for="crewHoursPreset">Hours</label>
+      <div class="field" id="hoursField"><label for="crewHoursPreset">Hours</label>
         <select id="crewHoursPreset">
           <option value="2">2h</option>
           <option value="4">4h</option>
@@ -763,23 +771,23 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
           <option value="24">24h</option>
           <option value="custom">custom…</option>
         </select>
-        <input id="crewHours" type="number" min="1" max="24" value="6" class="custom-hours" style="display:none"></div>
-        <div class="field"><label for="crewTarget">Target</label>
-        <input id="crewTarget" type="text" placeholder="(default config target)"></div>
-        <div class="field" id="checkField" style="display:none"><label for="crewCheck">Check command</label>
-        <input id="crewCheck" type="text" placeholder="npm test"></div>
-        <div class="field inline"><label for="crewDryRun">Dry run</label>
-        <input id="crewDryRun" type="checkbox"></div>
-        <button id="crewStart" class="btn primary">Start crew</button>
+        <input id="crewHours" type="number" min="1" max="24" value="6" class="custom-hours" style="display:none">
       </div>
-      <div class="launcher-row muted note">Shift runs until its hours expire or you stop it. One-cycle and repair processes finish on their own.</div>
+      <div class="field"><label for="crewTarget">Target</label>
+        <input id="crewTarget" type="text" placeholder="(default config target)"></div>
+      <div class="field" id="checkField" style="display:none"><label for="crewCheck">Check command</label>
+        <input id="crewCheck" type="text" placeholder="npm test"></div>
+      <div class="field field-inline"><label class="check" for="crewDryRun"><input id="crewDryRun" type="checkbox"> Dry run</label></div>
+      <button id="crewStart" class="btn primary" type="button">Start crew</button>
     </div>
     <div class="row controls-row">
-      <span class="control-label">Auto-merge green PRs:</span>
-      <button id="autoMergeOff" class="btn seg" data-auto-merge="off">Off</button>
-      <button id="autoMergeGreen" class="btn seg" data-auto-merge="green">Green only</button>
+      <span class="control-label">Auto-merge green PRs</span>
+      <div class="segmented" role="group" aria-label="Auto-merge mode">
+        <button id="autoMergeOff" class="seg active" data-auto-merge="off" type="button">Off</button>
+        <button id="autoMergeGreen" class="seg" data-auto-merge="green" type="button">Green only</button>
+      </div>
       <span id="autoMergeState" class="pill">off</span>
-      <span class="muted">Manual merge always re-checks conflicts, CI, and candidate-bound SonarQube verification.</span>
+      <span class="hint">Manual merge always re-checks conflicts, CI, and candidate-bound SonarQube verification.</span>
     </div>
     <div id="actionStatus" class="detail" role="status" aria-live="polite"></div>
   </section>
@@ -787,39 +795,39 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
     : "";
 
   const crewSection = interactive
-    ? `  <section id="view-crew">
-    <div class="section-head"><h2>Crew processes</h2><span id="crewCount" class="muted"></span></div>
+    ? `  <section id="view-crew" class="view panel">
+    <div class="panel-head"><h3>Crew processes</h3><span id="crewCount" class="hint"></span></div>
     <div id="crewProcesses"><div class="empty">No detached crew processes running.</div></div>
   </section>
 `
     : "";
 
-  const prSection = `  <section id="view-prs">
-    <div class="section-head"><h2>Pull requests</h2></div>
+  const prSection = `  <section id="view-prs" class="view panel">
+    <div class="panel-head"><h3>Pull requests</h3></div>
     <div id="pullRequests"><div class="empty">No watched pull requests yet.</div></div>
   </section>
 `;
 
-  const handoffSection = `  <section id="view-handoffs">
-    <div class="section-head"><h2>Needs a human</h2></div>
+  const handoffSection = `  <section id="view-handoffs" class="view panel">
+    <div class="panel-head"><h3>Needs a human</h3></div>
     <div id="handoffs"><div class="empty">No handoffs needing review.</div></div>
   </section>
 `;
 
-  const tracersSection = `  <section id="view-tracers">
-    <div class="section-head"><h2>Work tracers</h2><span class="muted">Pick an issue or dependency to trace its lifecycle</span></div>
+  const tracersSection = `  <section id="view-tracers" class="view panel">
+    <div class="panel-head"><h3>Work tracers</h3><span class="hint">Pick an issue or dependency to trace its lifecycle</span></div>
     <div class="two-col">
       <div>
         <div id="issueTracer" class="tracer">
           <select id="issueSelect"><option value="">Select an issue…</option></select>
-          <button id="issueRefresh" class="btn">Refresh</button>
+          <button id="issueRefresh" class="btn" type="button">Refresh</button>
         </div>
         <div id="issueStack" class="stack"><div class="empty">Select an issue to trace its lifecycle.</div></div>
       </div>
       <div>
         <div id="depTracer" class="tracer">
           <select id="depSelect"><option value="">Select a dependency…</option></select>
-          <button id="depRefresh" class="btn">Refresh</button>
+          <button id="depRefresh" class="btn" type="button">Refresh</button>
         </div>
         <div id="depStack" class="stack"><div class="empty">Select a dependency to trace its upgrade lifecycle.</div></div>
       </div>
@@ -827,115 +835,42 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
   </section>
 `;
 
-  const changesSection = `  <section id="view-changes">
-    <div class="section-head"><h2>Changes to review</h2><span id="taskCount" class="muted"></span></div>
+  const changesSection = `  <section id="view-changes" class="view panel">
+    <div class="panel-head"><h3>Changes to review</h3><span id="taskCount" class="hint"></span></div>
     <div id="changes"><div class="empty">No tasks yet.</div></div>
   </section>
 `;
 
-  const timelineSection = `  <section id="view-timeline">
-    <div class="section-head"><h2>Timeline</h2></div>
+  const timelineSection = `  <section id="view-timeline" class="view panel">
+    <div class="panel-head"><h3>Timeline</h3></div>
     <div id="filters" class="filters">
-      <button data-filter="all" class="active btn seg">All</button>
-      <button data-filter="attempts" class="btn seg">Attempts</button>
-      <button data-filter="failures" class="btn seg">Failures</button>
-      <button data-filter="restarts" class="btn seg">Restarts</button>
-      <button data-filter="verification" class="btn seg">Verification</button>
-      <button data-filter="github" class="btn seg">GitHub</button>
+      <button data-filter="all" class="seg active" type="button">All</button>
+      <button data-filter="attempts" class="seg" type="button">Attempts</button>
+      <button data-filter="failures" class="seg" type="button">Failures</button>
+      <button data-filter="restarts" class="seg" type="button">Restarts</button>
+      <button data-filter="verification" class="seg" type="button">Verification</button>
+      <button data-filter="github" class="seg" type="button">GitHub</button>
     </div>
     <div id="timeline" class="timeline"><div class="empty">No events yet.</div></div>
   </section>
 `;
 
-  const reportSection = `  <section id="view-report">
-    <div class="section-head"><h2>Morning report</h2></div>
+  const reportSection = `  <section id="view-report" class="view panel">
+    <div class="panel-head"><h3>Morning report</h3></div>
     <pre id="report" class="pre">No morning report yet.</pre>
   </section>
 `;
 
-  const nav = interactive
-    ? `  <nav class="sidebar">
-    <div class="brand"><span class="logo">☕</span><span><span class="brand-text">NightCoke</span><span class="brand-sub">crew control room</span></span></div>
-    <div class="nav-group">
-      <div class="nav-group-title">Overview</div>
-      <button class="nav-btn active" data-view="overview"><span class="ic">◈</span>Home</button>
-      <button class="nav-btn" data-view="timeline"><span class="ic">≣</span>Timeline</button>
-      <button class="nav-btn" data-view="report"><span class="ic">☰</span>Report</button>
-    </div>
-    <div class="nav-group">
-      <div class="nav-group-title">Work</div>
-      <button class="nav-btn" data-view="changes"><span class="ic">▤</span>Changes <span id="navTasks" class="nav-badge" style="display:none"></span></button>
-      <button class="nav-btn" data-view="prs"><span class="ic">⇅</span>Pull requests <span id="navPrs" class="nav-badge" style="display:none"></span></button>
-      <button class="nav-btn" data-view="handoffs"><span class="ic">⚠</span>Needs a human <span id="navHandoffs" class="nav-badge" style="display:none"></span></button>
-      <button class="nav-btn" data-view="tracers"><span class="ic">⌖</span>Tracers</button>
-    </div>
-    <div class="nav-group">
-      <div class="nav-group-title">Run</div>
-      <button class="nav-btn" data-view="crew"><span class="ic">⚙</span>Crew <span id="navCrew" class="nav-badge ok" style="display:none"></span></button>
-    </div>
-    <div class="sidebar-foot">Bound to 127.0.0.1 · actions are token-authenticated</div>
-  </nav>
-`
-    : "";
-
-  const sidebarLayout = interactive
-    ? `<div class="layout">
-  ${nav}
-  <div class="main">
-    <div class="content">
-      <section id="view-overview" class="active">
-        ${launcher}
-        <div class="section-head"><h2>Home · at a glance</h2></div>
-        <div id="hero" class="hero"><div class="empty">Loading…</div></div>
-        <div id="glance" class="cards"><div class="empty">Loading…</div></div>
-        <div class="home-grid">
-          <div>
-            <div class="section-head"><h2>Needs a human</h2></div>
-            <div id="homeHandoffs"><div class="empty">No handoffs needing review.</div></div>
-          </div>
-          <div>
-            <div class="section-head"><h2>Ready to merge</h2></div>
-            <div id="homeReady"><div class="empty">No PRs ready to merge.</div></div>
-          </div>
-        </div>
-        <div class="section-head"><h2>Latest activity</h2></div>
-        <div id="homeActivity" class="home-activity"><div class="empty">No events yet.</div></div>
-      </section>
-      ${crewSection}
-      ${prSection}
-      ${handoffSection}
-      ${tracersSection}
-      ${changesSection}
-      ${timelineSection}
-      ${reportSection}
-    </div>
-  </div>
-</div>`
-    : `<div class="content">
-      <section id="view-overview" class="active">
-        <div class="section-head"><h2>Home · at a glance</h2></div>
-        <div id="hero" class="hero"><div class="empty">Loading…</div></div>
-        <div id="glance" class="cards"><div class="empty">Loading…</div></div>
-        <div class="home-grid">
-          <div>
-            <div class="section-head"><h2>Needs a human</h2></div>
-            <div id="homeHandoffs"><div class="empty">No handoffs needing review.</div></div>
-          </div>
-          <div>
-            <div class="section-head"><h2>Ready to merge</h2></div>
-            <div id="homeReady"><div class="empty">No PRs ready to merge.</div></div>
-          </div>
-        </div>
-        <div class="section-head"><h2>Latest activity</h2></div>
-        <div id="homeActivity" class="home-activity"><div class="empty">No events yet.</div></div>
-      </section>
-      ${prSection}
-      ${handoffSection}
-      ${tracersSection}
-      ${changesSection}
-      ${timelineSection}
-      ${reportSection}
-    </div>`;
+  const tabs = `  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button class="tab active" data-view="overview" type="button"><span class="tab-ic" aria-hidden="true">◈</span>Home</button>
+    ${interactive ? `<button class="tab" data-view="crew" type="button"><span class="tab-ic" aria-hidden="true">⚙</span>Crew <span id="navCrew" class="tab-badge ok" style="display:none"></span></button>
+    ` : ""}<button class="tab" data-view="changes" type="button"><span class="tab-ic" aria-hidden="true">▤</span>Changes${interactive ? ` <span id="navTasks" class="tab-badge" style="display:none"></span>` : ""}</button>
+    <button class="tab" data-view="prs" type="button"><span class="tab-ic" aria-hidden="true">⇅</span>Pull requests${interactive ? ` <span id="navPrs" class="tab-badge" style="display:none"></span>` : ""}</button>
+    <button class="tab" data-view="handoffs" type="button"><span class="tab-ic" aria-hidden="true">⚠</span>Needs a human${interactive ? ` <span id="navHandoffs" class="tab-badge warn" style="display:none"></span>` : ""}</button>
+    <button class="tab" data-view="tracers" type="button"><span class="tab-ic" aria-hidden="true">⌖</span>Tracers</button>
+    <button class="tab" data-view="timeline" type="button"><span class="tab-ic" aria-hidden="true">≣</span>Timeline</button>
+    <button class="tab" data-view="report" type="button"><span class="tab-ic" aria-hidden="true">☰</span>Report</button>
+  </nav>`;
 
   const script = BASE_SCRIPT.replace("__INTERACTIVE__", interactive ? "true" : "false")
     + (interactive ? INTERACTIVE_SCRIPT : "");
@@ -948,191 +883,393 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
 ${tokenMeta}
 <title>NightCoke ${interactive ? "crew control room" : "dashboard"}</title>
 <style>
+  /* Material Design 3 color roles — tonal palette generated from a teal source color. */
   :root {
     color-scheme: dark;
-    --bg:#0a0e14; --bg-soft:#0f141b; --panel:#121821; --panel-2:#171f2a;
-    --line:#232c39; --line-soft:#1b2430;
-    --text:#e7edf5; --muted:#8b98a9; --faint:#5d6b7d;
-    --ok:#34d399; --warn:#fbbf24; --bad:#f87171;
-    --accent:#38bdf8; --accent-2:#a78bfa; --accent-soft:rgba(56,189,248,.10);
-    --success-soft:rgba(52,211,153,.12); --danger-soft:rgba(248,113,113,.12); --warn-soft:rgba(251,191,36,.12);
-    --shadow:0 4px 14px rgba(0,0,0,.35);
-    --radius:12px;
-    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --md-primary:#4fd8d6; --md-on-primary:#003737;
+    --md-primary-container:#004f4f; --md-on-primary-container:#9cf1ef;
+    --md-secondary:#b0cccb; --md-secondary-container:#334b4b; --md-on-secondary-container:#cce8e7;
+    --md-tertiary:#b3c7e6; --md-tertiary-container:#334a63; --md-on-tertiary-container:#d3e4ff;
+    --md-error:#ffb4ab; --md-error-container:#93000a; --md-on-error-container:#ffdad6;
+    --md-success:#7cdb8a; --md-success-container:#1f4a2a; --md-on-success-container:#b6f0c0;
+    --md-warning:#f3c36b; --md-warning-container:#4d3a10; --md-on-warning-container:#ffe2a8;
+    --md-surface:#0e1514;
+    --md-surface-lowest:#090f0f;
+    --md-surface-low:#161d1d;
+    --md-surface-container:#1a2121;
+    --md-surface-high:#252b2b;
+    --md-surface-highest:#303636;
+    --md-on-surface:#dde4e3;
+    --md-on-surface-variant:#bec8c8;
+    --md-outline:#889392;
+    --md-outline-variant:#3f4949;
+    --md-shadow-1:0 1px 2px rgba(0,0,0,.35), 0 1px 3px 1px rgba(0,0,0,.15);
+    --md-shadow-2:0 2px 6px rgba(0,0,0,.4), 0 4px 12px rgba(0,0,0,.25);
+    --md-r-xs:4px; --md-r-s:8px; --md-r-m:12px; --md-r-l:16px; --md-r-xl:28px; --md-r-full:999px;
+    --md-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --md-sans:"Roboto",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
   }
   :root[data-theme="light"] {
     color-scheme: light;
-    --bg:#f4f6f9; --bg-soft:#ffffff; --panel:#ffffff; --panel-2:#f2f4f8;
-    --line:#d6dbe3; --line-soft:#e4e8ee;
-    --text:#1c2430; --muted:#5b6b7c; --faint:#8494a6;
-    --ok:#16a34a; --warn:#b45309; --bad:#dc2626;
-    --accent:#0284c7; --accent-2:#7c3aed; --accent-soft:rgba(2,132,199,.08);
-    --success-soft:rgba(22,163,74,.1); --danger-soft:rgba(220,38,38,.08); --warn-soft:rgba(180,83,9,.1);
-    --shadow:0 1px 4px rgba(20,30,45,.08);
-    --radius:12px;
+    --md-primary:#006a6a; --md-on-primary:#ffffff;
+    --md-primary-container:#9cf1ef; --md-on-primary-container:#002020;
+    --md-secondary:#4a6363; --md-secondary-container:#cce8e7; --md-on-secondary-container:#051f1f;
+    --md-tertiary:#4b607c; --md-tertiary-container:#d3e4ff; --md-on-tertiary-container:#041c35;
+    --md-error:#ba1a1a; --md-error-container:#ffdad6; --md-on-error-container:#410002;
+    --md-success:#2e6b34; --md-success-container:#b7f1c0; --md-on-success-container:#00210a;
+    --md-warning:#7d5700; --md-warning-container:#ffe2a8; --md-on-warning-container:#271900;
+    --md-surface:#f4fbf9;
+    --md-surface-lowest:#ffffff;
+    --md-surface-low:#eef5f3;
+    --md-surface-container:#e8f0ee;
+    --md-surface-high:#e2eae8;
+    --md-surface-highest:#dce4e2;
+    --md-on-surface:#161d1d;
+    --md-on-surface-variant:#3f4949;
+    --md-outline:#6f7979;
+    --md-outline-variant:#bec8c8;
+    --md-shadow-1:0 1px 2px rgba(20,30,30,.12), 0 1px 3px 1px rgba(20,30,30,.06);
+    --md-shadow-2:0 2px 6px rgba(20,30,30,.14), 0 4px 12px rgba(20,30,30,.08);
   }
   * { box-sizing:border-box; }
-  html,body { height:100%; }
-  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Inter,Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; -webkit-font-smoothing:antialiased; }
-  a { color:var(--accent); text-decoration:none; }
-  a:hover { text-decoration:underline; }
-  .layout { display:flex; min-height:100vh; }
-  /* ---- sidebar ---- */
-  .sidebar { width:232px; flex-shrink:0; background:var(--bg-soft); border-right:1px solid var(--line); padding:16px 12px; display:flex; flex-direction:column; gap:2px; overflow-y:auto; position:sticky; top:0; height:100vh; }
-  .sidebar .brand { display:flex; align-items:center; gap:10px; padding:4px 8px 18px; }
-  .sidebar .brand .logo { width:30px; height:30px; border-radius:8px; background:linear-gradient(135deg,var(--accent),var(--accent-2)); display:flex; align-items:center; justify-content:center; font-size:15px; color:#fff; box-shadow:0 2px 8px rgba(56,189,248,.35); }
-  .sidebar .brand .brand-text { font-weight:700; font-size:15px; letter-spacing:.2px; }
-  .sidebar .brand .brand-sub { font-size:10.5px; color:var(--faint); display:block; font-weight:500; }
-  .nav-group { margin-top:6px; }
-  .nav-group-title { font-size:10px; text-transform:uppercase; letter-spacing:.1em; color:var(--faint); padding:6px 8px; }
-  .sidebar .nav-btn { display:flex; align-items:center; gap:10px; padding:8px 10px; border:0; background:transparent; color:var(--muted); font:inherit; font-size:13px; border-radius:8px; cursor:pointer; text-align:left; width:100%; transition:background .12s,color .12s; }
-  .sidebar .nav-btn:hover { background:var(--accent-soft); color:var(--text); }
-  .sidebar .nav-btn.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
-  .sidebar .nav-btn .ic { width:18px; text-align:center; flex-shrink:0; font-size:14px; }
-  .sidebar .nav-badge { margin-left:auto; font-size:10.5px; padding:1px 7px; border-radius:999px; background:var(--danger-soft); color:var(--bad); font-weight:600; }
-  .sidebar .nav-badge.warn { background:var(--warn-soft); color:var(--warn); }
-  .sidebar .nav-badge.ok { background:var(--success-soft); color:var(--ok); }
-  .sidebar-foot { margin-top:auto; padding:10px 8px; font-size:11px; color:var(--faint); border-top:1px solid var(--line-soft); }
-  .main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  /* ---- topbar ---- */
-  .topbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 22px; border-bottom:1px solid var(--line); background:var(--bg-soft); position:sticky; top:0; z-index:10; backdrop-filter:blur(8px); }
-  .topbar h1 { font-size:17px; margin:0; font-weight:650; }
-  .topbar .spacer { flex:1; }
-  .topbar .live { font-size:11px; color:var(--faint); font-family:var(--mono); }
-  .topbar label { display:inline; margin:0; color:var(--faint); font-size:11px; }
-  .content { flex:1; overflow-y:auto; padding:20px 22px; max-width:1400px; width:100%; margin:0 auto; }
-  .content section { display:none; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:18px; margin-bottom:18px; box-shadow:var(--shadow); }
-  .content section.active { display:block; }
-  .section-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
-  .section-head h2 { font-size:12px; margin:0; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:650; }
-  .section-head .hint { font-size:11.5px; color:var(--faint); }
-  h1 { font-size:17px; margin:0; }
-  label { color:var(--muted); font-size:11.5px; margin-bottom:4px; display:block; }
-  select, button, input { background:var(--panel-2); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:inherit; font-size:13px; }
-  select:focus, button:focus, input:focus { outline:2px solid var(--accent-soft); outline-offset:1px; border-color:var(--accent); }
-  button { cursor:pointer; transition:background .12s,border-color .12s; }
-  button:hover { border-color:var(--accent); }
-  button:disabled { opacity:.45; cursor:not-allowed; }
-  .btn { border:1px solid var(--line); background:var(--panel-2); }
-  .btn.primary { background:linear-gradient(135deg,var(--accent),var(--accent-2)); border-color:transparent; color:#fff; font-weight:600; box-shadow:0 2px 10px rgba(56,189,248,.3); }
-  .btn.primary:hover { filter:brightness(1.08); }
-  .btn.seg.active { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
-  input[type="checkbox"] { width:auto; }
-  /* ---- launcher ---- */
-  .launcher { display:grid; gap:10px; }
-  .launcher-row { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
-  .launcher-row .field { display:flex; flex-direction:column; }
-  .launcher-row .field.inline { flex-direction:row; align-items:center; gap:6px; }
-  .launcher-row .field.inline label { margin:0; }
-  .launcher-row input[type="text"], .launcher-row input[type="number"] { min-width:150px; }
-  .launcher-row input.custom-hours { width:80px; min-width:0; }
-  .controls-row { gap:10px; margin-top:14px; align-items:center; }
-  .control-label { font-size:12.5px; color:var(--muted); }
-  .note { font-size:11.5px; color:var(--faint); }
-  .muted { color:var(--muted); }
-  /* ---- cards / glance ---- */
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
-  .card { background:var(--panel-2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-  .card .label { color:var(--muted); font-size:10px; text-transform:uppercase; letter-spacing:.08em; font-weight:600; }
-  .card .value { font-size:20px; margin-top:4px; word-break:break-word; font-weight:700; font-family:var(--mono); }
-  .card.clickable { cursor:pointer; transition:border-color .12s, transform .12s, box-shadow .12s; }
-  .card.clickable:hover { border-color:var(--accent); transform:translateY(-2px); box-shadow:0 4px 12px rgba(56,189,248,.15); }
-  .card .value.big { font-size:26px; }
-  .card .sub { font-size:11px; color:var(--faint); margin-top:2px; }
-  .card.tone-ok { border-color:color-mix(in srgb,var(--ok) 35%,var(--line)); }
-  .card.tone-bad { border-color:color-mix(in srgb,var(--bad) 45%,var(--line)); }
-  .card.tone-ok .value { color:var(--ok); }
-  .card.tone-bad .value { color:var(--bad); }
-  .card .value::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; vertical-align:middle; background:var(--faint); }
-  .card.tone-ok .value::before { background:var(--ok); box-shadow:0 0 6px var(--ok); }
-  .card.tone-bad .value::before { background:var(--bad); box-shadow:0 0 6px var(--bad); }
-  .hero { background:linear-gradient(135deg,var(--accent-soft),transparent 70%),var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; margin-bottom:14px; display:flex; flex-wrap:wrap; gap:18px; align-items:center; }
-  .hero .hero-run { font-size:16px; font-weight:650; font-family:var(--mono); }
-  .hero .hero-meta { color:var(--muted); font-size:12px; }
-  .hero .hero-meta span { margin-right:16px; }
-  .home-grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; margin-top:16px; }
-  .home-grid .section-head { margin-bottom:8px; }
-  .home-activity { margin-top:8px; }
-  .home-activity .row { padding:6px 0; border-top:1px solid var(--line-soft); font-size:12px; align-items:baseline; }
-  .home-activity .row:first-child { border-top:0; }
-  .home-list-item { display:flex; gap:8px; align-items:center; padding:7px 0; border-top:1px solid var(--line-soft); font-size:12.5px; }
-  .home-list-item:first-child { border-top:0; }
-  /* ---- items / lists ---- */
-  .item { border-top:1px solid var(--line-soft); padding:10px 0; }
-  .item:first-child { border-top:0; }
-  .item-head { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  .item-head .toggle { border:0; background:transparent; color:var(--faint); padding:0 2px; font-size:13px; line-height:1; }
-  .item-head .toggle:hover { color:var(--text); }
-  .item-details { overflow:hidden; padding-top:8px; }
-  .item-details.collapsed { display:none; }
-  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  /* ---- pills / status ---- */
-  .pill { font-size:10.5px; padding:2px 9px; border-radius:999px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; font-weight:600; }
-  .pill.ok { border-color:transparent; color:var(--ok); background:var(--success-soft); }
-  .pill.bad { border-color:transparent; color:var(--bad); background:var(--danger-soft); }
-  .pill.warn { border-color:transparent; color:var(--warn); background:var(--warn-soft); }
-  .pill.running { border-color:transparent; color:var(--ok); background:var(--success-soft); }
-  .pill.running::before, .pill.ok::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; margin-right:5px; vertical-align:middle; }
-  .pill.stopping { border-color:transparent; color:var(--warn); background:var(--warn-soft); }
-  .detail { color:var(--muted); font-size:12px; margin-top:4px; word-break:break-word; }
-  .detail.error { color:var(--bad); }
-  .mono { font-family:var(--mono); font-size:12px; }
-  /* ---- timeline ---- */
-  .timeline { max-height:520px; overflow:auto; }
-  .event { display:grid; grid-template-columns:200px 180px 1fr; gap:8px; padding:6px 0; border-top:1px solid var(--line-soft); font-size:12px; align-items:baseline; }
-  .event:first-child { border-top:0; }
-  .event .ts { color:var(--faint); }
-  .event .type { color:var(--accent-2); font-weight:600; }
-  .pre { white-space:pre-wrap; font-family:var(--mono); font-size:12px; color:var(--muted); max-height:560px; overflow:auto; background:var(--panel-2); border:1px solid var(--line); border-radius:8px; padding:12px; }
-  .filters { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px; }
-  .empty { color:var(--faint); padding:10px 0; font-size:12.5px; }
-  /* ---- crew processes ---- */
-  .proc-card { border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:10px; background:var(--panel-2); }
-  .proc-log { max-height:180px; overflow:auto; white-space:pre-wrap; font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:8px; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px; }
-  .tracer { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-  .tracer select { flex:1; min-width:180px; }
-  .stack { margin-top:10px; }
-  .stack .row { padding:6px 0; border-top:1px solid var(--line-soft); align-items:baseline; }
-  .stack .row:first-child { border-top:0; }
-  .two-col { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
-  .sonar-embed { margin-top:10px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-  .sonar-embed .embed-bar { display:flex; align-items:center; gap:8px; padding:7px 10px; font-size:11px; color:var(--muted); background:var(--panel-2); border-bottom:1px solid var(--line); }
-  .sonar-embed iframe { width:100%; height:400px; border:0; display:block; background:#fff; }
-  .stack .row .ts { color:var(--faint); }
-  .stack .row .type { color:var(--accent-2); }
-  /* ---- scrollbar ---- */
-  ::-webkit-scrollbar { width:9px; height:9px; }
-  ::-webkit-scrollbar-thumb { background:var(--line); border-radius:6px; }
-  ::-webkit-scrollbar-track { background:transparent; }
-  @media (max-width:900px) {
-    .layout { flex-direction:column; }
-    .sidebar { width:100%; height:auto; position:static; flex-direction:row; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line); padding:8px; }
-    .sidebar .brand, .sidebar-foot, .nav-group-title { display:none; }
-    .two-col { grid-template-columns:1fr; }
+  html { scroll-behavior:smooth; }
+  body {
+    margin:0; min-height:100vh;
+    font-family:var(--md-sans); color:var(--md-on-surface); line-height:1.5;
+    background:
+      radial-gradient(1100px 420px at 12% -8%, color-mix(in srgb, var(--md-primary) 14%, transparent), transparent 60%),
+      radial-gradient(900px 420px at 92% -12%, color-mix(in srgb, var(--md-tertiary) 12%, transparent), transparent 60%),
+      var(--md-surface);
+    -webkit-font-smoothing:antialiased;
   }
-  @media (max-width:760px) { .event { grid-template-columns:1fr; } }
+  a { color:var(--md-primary); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  /* ---- Top app bar (translucent "liquid glass" surface) ---- */
+  .topbar {
+    position:sticky; top:0; z-index:30;
+    background:color-mix(in srgb, var(--md-surface) 78%, transparent);
+    backdrop-filter:blur(18px) saturate(1.4);
+    -webkit-backdrop-filter:blur(18px) saturate(1.4);
+    border-bottom:1px solid var(--md-outline-variant);
+  }
+  .topbar-row { display:flex; align-items:center; gap:16px; flex-wrap:wrap; padding:10px 20px; }
+  .brand { display:flex; align-items:center; gap:11px; min-width:0; }
+  .brand-mark {
+    width:40px; height:40px; border-radius:var(--md-r-m); flex-shrink:0;
+    background:var(--md-primary-container); color:var(--md-on-primary-container);
+    display:flex; align-items:center; justify-content:center; font-size:19px;
+    box-shadow:var(--md-shadow-1);
+  }
+  .brand-name { font-weight:700; font-size:18px; letter-spacing:-.01em; }
+  .brand-sub { color:var(--md-on-surface-variant); font-size:12px; margin-left:6px; }
+  .topbar-tools { margin-left:auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .tool { display:flex; align-items:center; gap:6px; }
+  .tool label { color:var(--md-on-surface-variant); font-size:11.5px; font-weight:600; }
+  .live { color:var(--md-on-surface-variant); font-size:11px; }
+  .icon-btn {
+    width:40px; height:40px; border-radius:50%; padding:0;
+    display:inline-flex; align-items:center; justify-content:center;
+    background:transparent; color:var(--md-on-surface-variant);
+    border:1px solid var(--md-outline-variant); font-size:16px;
+  }
+  .icon-btn:hover { background:color-mix(in srgb, var(--md-on-surface) 8%, transparent); }
+  /* ---- Pill tabs (horizontal navigation, no sidebar) ---- */
+  .tabs {
+    display:flex; gap:6px; padding:0 20px 10px; overflow-x:auto;
+    scrollbar-width:none;
+  }
+  .tabs::-webkit-scrollbar { display:none; }
+  .tab {
+    display:inline-flex; align-items:center; gap:7px; white-space:nowrap;
+    padding:8px 14px; border:0; border-radius:var(--md-r-full);
+    background:transparent; color:var(--md-on-surface-variant);
+    font-size:13px; font-weight:600; cursor:pointer;
+    transition:background .15s, color .15s;
+  }
+  .tab:hover { background:color-mix(in srgb, var(--md-on-surface) 8%, transparent); color:var(--md-on-surface); }
+  .tab.active { background:var(--md-primary-container); color:var(--md-on-primary-container); }
+  .tab-ic { font-size:13px; line-height:1; }
+  .tab-badge {
+    display:inline-flex; align-items:center; justify-content:center;
+    min-width:18px; height:18px; padding:0 5px; border-radius:var(--md-r-full);
+    font-size:10.5px; font-weight:700;
+    background:var(--md-secondary-container); color:var(--md-on-secondary-container);
+  }
+  .tab-badge.ok { background:var(--md-success-container); color:var(--md-on-success-container); }
+  .tab-badge.warn { background:var(--md-warning-container); color:var(--md-on-warning-container); }
+  .tab-badge.bad { background:var(--md-error-container); color:var(--md-on-error-container); }
+  /* ---- Layout ---- */
+  .page { max-width:1400px; margin:0 auto; padding:20px; }
+  .view { display:none; }
+  .view.active { display:block; }
+  .bento { display:grid; grid-template-columns:repeat(12, minmax(0,1fr)); gap:16px; }
+  .span-12 { grid-column:span 12; }
+  .span-8 { grid-column:span 8; }
+  .span-6 { grid-column:span 6; }
+  .span-4 { grid-column:span 4; }
+  .panel {
+    background:var(--md-surface-low);
+    border:1px solid var(--md-outline-variant);
+    border-radius:var(--md-r-l);
+    box-shadow:var(--md-shadow-1);
+    padding:18px;
+    margin-bottom:16px;
+  }
+  .bento .panel { margin-bottom:0; }
+  .panel-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  .panel-head h3 { margin:0; font-size:14px; font-weight:700; color:var(--md-on-surface); letter-spacing:.01em; }
+  .hint { color:var(--md-on-surface-variant); font-size:12px; }
+  .muted { color:var(--md-on-surface-variant); }
+  .mono { font-family:var(--md-mono); font-size:12px; }
+  .detail { color:var(--md-on-surface-variant); font-size:12.5px; margin-top:5px; word-break:break-word; }
+  .detail.error { color:var(--md-error); }
+  .empty { color:var(--md-on-surface-variant); padding:14px 0; font-size:13px; text-align:center; opacity:.9; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .actions { margin-left:auto; }
+  /* ---- Material controls ---- */
+  select, input[type="text"], input[type="number"] {
+    background:var(--md-surface-lowest); color:var(--md-on-surface);
+    border:1px solid var(--md-outline); border-radius:var(--md-r-s);
+    padding:8px 12px; font:inherit; font-size:13px;
+  }
+  select { padding-right:28px; }
+  select:focus, input:focus, button:focus-visible, .tab:focus-visible {
+    outline:2px solid var(--md-primary); outline-offset:2px;
+  }
+  button { font:inherit; cursor:pointer; }
+  .btn {
+    background:transparent; color:var(--md-primary);
+    border:1px solid var(--md-outline); border-radius:var(--md-r-full);
+    padding:8px 16px; font-size:13px; font-weight:600;
+    transition:background .15s, border-color .15s;
+  }
+  .btn:hover { background:color-mix(in srgb, var(--md-primary) 10%, transparent); border-color:var(--md-primary); }
+  .btn.primary {
+    background:var(--md-primary); color:var(--md-on-primary);
+    border-color:transparent; box-shadow:var(--md-shadow-1);
+  }
+  .btn.primary:hover { filter:brightness(1.06); }
+  .seg {
+    background:transparent; color:var(--md-on-surface-variant);
+    border:1px solid var(--md-outline); border-radius:var(--md-r-full);
+    padding:7px 14px; font-size:12.5px; font-weight:600;
+    transition:background .15s, color .15s;
+  }
+  .seg:hover { background:color-mix(in srgb, var(--md-on-surface) 8%, transparent); }
+  .seg.active { background:var(--md-secondary-container); color:var(--md-on-secondary-container); border-color:transparent; }
+  .segmented { display:inline-flex; border:1px solid var(--md-outline); border-radius:var(--md-r-full); overflow:hidden; }
+  .segmented .seg { border:0; border-radius:0; }
+  .segmented .seg + .seg { border-left:1px solid var(--md-outline); }
+  label { color:var(--md-on-surface-variant); font-size:11.5px; font-weight:600; }
+  input[type="checkbox"] { width:auto; accent-color:var(--md-primary); }
+  /* ---- Launcher ---- */
+  .launcher-panel { margin-bottom:16px; }
+  .launcher { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; }
+  .field { display:flex; flex-direction:column; gap:4px; min-width:140px; }
+  .field label { display:block; }
+  .field input[type="text"] { min-width:190px; }
+  .field .custom-hours { width:100px; }
+  .field-inline { justify-content:center; }
+  .field-inline .check { display:inline-flex; align-items:center; gap:6px; margin-bottom:8px; font-size:12.5px; cursor:pointer; }
+  .controls-row { margin-top:12px; gap:10px; }
+  .control-label { font-size:12.5px; font-weight:600; color:var(--md-on-surface-variant); }
+  /* ---- Hero bento card ---- */
+  #hero {
+    position:relative; overflow:hidden; min-height:230px;
+    display:flex; flex-direction:column; justify-content:center; gap:12px;
+    padding:24px;
+    border-color:transparent; color:var(--md-on-primary-container);
+    background:linear-gradient(135deg, var(--md-primary-container) 0%, color-mix(in srgb, var(--md-primary-container) 45%, var(--md-surface-low)) 60%, var(--md-surface-low) 100%);
+  }
+  .hero-blob {
+    position:absolute; right:-70px; top:-90px; width:290px; height:290px; border-radius:50%;
+    background:radial-gradient(circle at 32% 32%, color-mix(in srgb, var(--md-tertiary) 55%, transparent), transparent 70%);
+    opacity:.6; pointer-events:none;
+  }
+  .hero-top { display:flex; gap:8px; flex-wrap:wrap; position:relative; z-index:1; }
+  .chip {
+    display:inline-flex; align-items:center; gap:6px;
+    font-size:11.5px; font-weight:700; padding:5px 12px; border-radius:var(--md-r-full);
+    background:color-mix(in srgb, var(--md-surface) 72%, transparent);
+    color:var(--md-on-surface);
+    backdrop-filter:blur(8px);
+  }
+  .chip-run { background:var(--md-success-container); color:var(--md-on-success-container); }
+  .chip-idle { background:color-mix(in srgb, var(--md-surface) 72%, transparent); color:var(--md-on-surface); }
+  .hero-title {
+    position:relative; z-index:1;
+    font-size:clamp(20px, 2.2vw, 28px); font-weight:700; letter-spacing:-.02em;
+    word-break:break-all; line-height:1.2;
+  }
+  .hero-meta { position:relative; z-index:1; display:flex; flex-wrap:wrap; gap:18px; margin-top:4px; }
+  .hero-meta-item { display:flex; flex-direction:column; gap:1px; min-width:0; }
+  .hero-meta-k { font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.08em; opacity:.7; }
+  .hero-meta-v { font-size:12.5px; word-break:break-word; }
+  /* ---- KPI bento tiles ---- */
+  .bento-glance { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:12px; align-content:start; }
+  .kpi {
+    display:flex; align-items:center; gap:12px; min-width:0;
+    padding:14px; border-radius:var(--md-r-l);
+    background:var(--md-surface-container);
+    border:1px solid transparent;
+    box-shadow:var(--md-shadow-1);
+    transition:transform .15s, border-color .15s, background .15s;
+  }
+  .kpi.clickable { cursor:pointer; }
+  .kpi.clickable:hover { transform:translateY(-2px); border-color:var(--md-primary); background:var(--md-surface-high); }
+  .kpi-ic {
+    width:42px; height:42px; flex-shrink:0; border-radius:50%;
+    display:flex; align-items:center; justify-content:center; font-size:18px;
+    background:var(--md-secondary-container); color:var(--md-on-secondary-container);
+  }
+  .kpi-body { min-width:0; }
+  .kpi-label { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.05em; color:var(--md-on-surface-variant); }
+  .kpi-value { font-size:22px; font-weight:700; line-height:1.25; color:var(--md-on-surface); font-family:var(--md-mono); word-break:break-word; }
+  .kpi.tone-ok .kpi-ic { background:var(--md-success-container); color:var(--md-on-success-container); }
+  .kpi.tone-bad .kpi-ic { background:var(--md-error-container); color:var(--md-on-error-container); }
+  .kpi.tone-warn .kpi-ic { background:var(--md-warning-container); color:var(--md-on-warning-container); }
+  .kpi.tone-ok .kpi-value { color:var(--md-success); }
+  .kpi.tone-bad .kpi-value { color:var(--md-error); }
+  .kpi.tone-warn .kpi-value { color:var(--md-warning); }
+  /* ---- Lists / chips ---- */
+  .item { border-top:1px solid var(--md-outline-variant); padding:12px 0; }
+  .item:first-child { border-top:0; padding-top:0; }
+  .item-head { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .item-head strong { font-size:14px; color:var(--md-on-surface); }
+  .item-details { padding-top:10px; }
+  .item-details.collapsed { display:none; }
+  .item-head .toggle { border:0; background:transparent; color:var(--md-on-surface-variant); padding:0 4px; font-size:13px; line-height:1; }
+  .item-head .toggle:hover { color:var(--md-on-surface); }
+  .pill {
+    display:inline-flex; align-items:center; gap:4px;
+    font-size:11px; font-weight:600; padding:3px 10px; border-radius:var(--md-r-full);
+    background:var(--md-surface-high); color:var(--md-on-surface-variant);
+    border:1px solid var(--md-outline-variant); white-space:nowrap;
+  }
+  .pill.ok { background:var(--md-success-container); color:var(--md-on-success-container); border-color:transparent; }
+  .pill.bad { background:var(--md-error-container); color:var(--md-on-error-container); border-color:transparent; }
+  .pill.warn { background:var(--md-warning-container); color:var(--md-on-warning-container); border-color:transparent; }
+  .pill.running { background:var(--md-success-container); color:var(--md-on-success-container); border-color:transparent; }
+  .pill.running::before { content:""; display:inline-block; width:6px; height:6px; border-radius:50%; background:currentColor; }
+  .pill.stopping { background:var(--md-warning-container); color:var(--md-on-warning-container); border-color:transparent; }
+  .home-list-item { display:flex; gap:10px; align-items:center; padding:9px 0; border-top:1px solid var(--md-outline-variant); font-size:13px; }
+  .home-list-item:first-child { border-top:0; }
+  .home-list-item strong { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .home-list-item .detail { margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* ---- Timeline / report / logs ---- */
+  .timeline { max-height:520px; overflow:auto; }
+  .event { display:grid; grid-template-columns:190px 170px 1fr; gap:10px; padding:8px 0; border-top:1px solid var(--md-outline-variant); font-size:12.5px; align-items:baseline; }
+  .event:first-child { border-top:0; }
+  .event .ts { color:var(--md-on-surface-variant); opacity:.85; }
+  .event .type { color:var(--md-primary); font-weight:600; }
+  .home-activity .row { padding:7px 0; border-top:1px solid var(--md-outline-variant); font-size:12px; align-items:baseline; }
+  .home-activity .row:first-child { border-top:0; }
+  .home-activity .ts { color:var(--md-on-surface-variant); opacity:.85; }
+  .home-activity .type { color:var(--md-primary); font-weight:600; }
+  .pre {
+    white-space:pre-wrap; font-family:var(--md-mono); font-size:12px; color:var(--md-on-surface-variant);
+    background:var(--md-surface-container); border:1px solid var(--md-outline-variant);
+    border-radius:var(--md-r-m); padding:14px; max-height:560px; overflow:auto;
+  }
+  .filters { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px; }
+  /* ---- Crew processes ---- */
+  .proc-card { background:var(--md-surface-container); border:1px solid var(--md-outline-variant); border-radius:var(--md-r-m); padding:14px; margin-bottom:12px; }
+  .proc-log {
+    max-height:180px; overflow:auto; white-space:pre-wrap; font-family:var(--md-mono); font-size:11px;
+    color:var(--md-on-surface-variant); margin-top:8px; background:var(--md-surface-lowest);
+    border:1px solid var(--md-outline-variant); border-radius:var(--md-r-s); padding:10px;
+  }
+  /* ---- Tracers ---- */
+  .two-col { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  .tracer { display:flex; gap:8px; align-items:center; }
+  .tracer select { flex:1; min-width:160px; }
+  .stack { margin-top:12px; }
+  .stack .row { padding:7px 0; border-top:1px solid var(--md-outline-variant); align-items:baseline; }
+  .stack .row:first-child { border-top:0; }
+  .stack .row .ts { color:var(--md-on-surface-variant); opacity:.85; }
+  .stack .row .type { color:var(--md-primary); font-weight:600; }
+  .sonar-embed { margin-top:12px; border:1px solid var(--md-outline-variant); border-radius:var(--md-r-m); overflow:hidden; }
+  .sonar-embed .embed-bar { display:flex; align-items:center; gap:8px; padding:8px 12px; font-size:11.5px; color:var(--md-on-surface-variant); background:var(--md-surface-container); border-bottom:1px solid var(--md-outline-variant); }
+  .sonar-embed iframe { width:100%; height:400px; border:0; display:block; background:#fff; }
+  /* ---- Scrollbars ---- */
+  ::-webkit-scrollbar { width:9px; height:9px; }
+  ::-webkit-scrollbar-thumb { background:var(--md-outline-variant); border-radius:6px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  @media (max-width:1080px) {
+    .span-8, .span-4, .span-6 { grid-column:span 12; }
+    .bento-glance { grid-template-columns:repeat(3, minmax(0,1fr)); }
+    #hero { min-height:190px; }
+  }
+  @media (max-width:760px) {
+    .page { padding:14px; }
+    .topbar-row { padding:10px 14px; }
+    .tabs { padding:0 14px 10px; }
+    .two-col { grid-template-columns:1fr; }
+    .bento-glance { grid-template-columns:repeat(2, minmax(0,1fr)); }
+    .event { grid-template-columns:1fr; gap:2px; }
+    .brand-sub { display:none; }
+  }
+  @media (max-width:460px) {
+    .bento-glance { grid-template-columns:1fr; }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { transition:none !important; animation:none !important; }
+  }
 </style>
 </head>
 <body>
 <header class="topbar">
-  <h1>NightCoke <span class="muted" style="font-weight:400;font-size:14px">· ${modeLabel}</span></h1>
-  <div class="spacer"></div>
-  <label for="runSelect" style="display:inline;margin:0 4px 0 0">Run</label>
-  <select id="runSelect"></select>
-  ${interactive ? `
-  <label for="refreshSelect" style="display:inline;margin:0 4px 0 8px">Refresh</label>
-  <select id="refreshSelect">
-    <option value="1000">1s</option>
-    <option value="3000" selected>3s</option>
-    <option value="5000">5s</option>
-    <option value="10000">10s</option>
-    <option value="30000">30s</option>
-    <option value="0">off</option>
-  </select>
-  <button id="themeToggle" class="btn" title="Toggle light/dark theme">🌓</button>` : ""}
-  <span id="live" class="live mono"></span>
+  <div class="topbar-row">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">☕</span>
+      <span class="brand-name">NightCoke</span>
+      <span class="brand-sub">· ${modeLabel}</span>
+    </div>
+    <div class="topbar-tools">
+      <span class="tool"><label for="runSelect">Run</label><select id="runSelect"></select></span>
+      ${interactive ? `<span class="tool"><label for="refreshSelect">Refresh</label>
+      <select id="refreshSelect">
+        <option value="1000">1s</option>
+        <option value="3000" selected>3s</option>
+        <option value="5000">5s</option>
+        <option value="10000">10s</option>
+        <option value="30000">30s</option>
+        <option value="0">off</option>
+      </select></span>
+      <button id="themeToggle" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme" type="button">🌓</button>` : ""}
+      <span id="live" class="live mono"></span>
+    </div>
+  </div>
+${tabs}
 </header>
-${sidebarLayout}
+<div class="page">
+  <section id="view-overview" class="view active">
+    ${launcher}
+    <div class="bento">
+      <div id="hero" class="panel span-8"><div class="empty">Loading…</div></div>
+      <div class="panel span-4">
+        <div class="panel-head"><h3>Needs a human</h3></div>
+        <div id="homeHandoffs"><div class="empty">No handoffs needing review.</div></div>
+      </div>
+      <div id="glance" class="bento-glance span-8"><div class="empty">Loading…</div></div>
+      <div class="panel span-4">
+        <div class="panel-head"><h3>Ready to merge</h3></div>
+        <div id="homeReady"><div class="empty">No PRs ready to merge.</div></div>
+      </div>
+      <div class="panel span-12">
+        <div class="panel-head"><h3>Latest activity</h3></div>
+        <div id="homeActivity" class="home-activity"><div class="empty">No events yet.</div></div>
+      </div>
+    </div>
+  </section>
+  ${crewSection}
+  ${prSection}
+  ${handoffSection}
+  ${tracersSection}
+  ${changesSection}
+  ${timelineSection}
+  ${reportSection}
+</div>
 <script>
 (function () {
 ${script}
