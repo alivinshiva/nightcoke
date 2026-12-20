@@ -2,15 +2,22 @@ import { existsSync } from "node:fs";
 import { rename, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { loadConfig, parseModels } from "./lib/env.js";
+import { applyConfigEnv, listProjects as listStoredProjects } from "./lib/projects.js";
+import { loadConfigForProject, parseModels } from "./lib/env.js";
 import { requestRequeue } from "./lib/control.js";
 import { runProcess } from "./lib/exec.js";
 import { RunLogger } from "./lib/log.js";
 import { listRuns } from "./lib/run-dirs.js";
 import { loadState, recomputeStats, requeueTask, saveState, statePath } from "./lib/state.js";
 import { writeMorningReport } from "./agents/reporter.js";
-import { startDashboard } from "./dashboard/server.js";
+import { startDashboard, type DashboardProjectSummary } from "./dashboard/server.js";
 import { ensureRun, runForHours, runOnce, runRepair } from "./orchestrator/crew.js";
+import { summarizeStack } from "./lib/detect.js";
+import {
+  initProjectCommand,
+  runProjectCommand,
+  type ProjectCommandFlags,
+} from "./lib/project-wizard.js";
 import type { CrewConfig, CrewState } from "./types.js";
 
 export function helpText(): string {
@@ -26,8 +33,16 @@ Usage:
   pnpm dashboard              Interactive loopback crew control room (auto-merge off by default)
   pnpm report                 Rebuild runs/morning-report.md from state
   pnpm reset                  Archive runs/state.json and start a fresh run
+  pnpm project <cmd>          Manage local projects: add, detect, list, show, remove
+  pnpm init-project [path]    Guided setup for a new project (alias of project add)
+
+Project setup:
+  pnpm project detect <path>  Show detected stack, requirements, and key storage guide
+  pnpm project add <path>     Add a repo with guided setup; keys stay local (0600)
+  pnpm project list           List added projects (never prints keys)
 
 Options:
+  --project <id>              Use a locally registered project profile
   --hours <n>                 Override NIGHTCOKE_HOURS
   --target <path>             Override NIGHTCOKE_TARGET
   --models <a,b,c>            Override NIGHTCOKE_MODELS
@@ -35,6 +50,16 @@ Options:
   --run-dir <path>            Select an explicit run directory
   --port <n>                  Override NIGHTCOKE_DASHBOARD_PORT
   --dry-run                   Scout + report only (no edits, no Tirion)
+  --yes                       Non-interactive project add (uses detected defaults/env)
+  --force                     Update an existing project profile
+  --sonar-project <key>       SonarQube project key for project add
+  --sonar-org <org>           SonarQube organization for project add
+  --sonar-host <url>          SonarQube host URL for project add
+  --sonar-candidate-key <key> Candidate SonarQube project key (SonarCloud Free)
+  --github-repo <owner/repo>  GitHub repo for project add
+  --github-enabled            Enable GitHub PR integration for project add
+  --test-command <cmd>        Override detected test command for project add
+  --runs-dir <path>           Runs directory for project add
   -h, --help                  Show this help`;
 }
 
@@ -53,11 +78,15 @@ export async function doctorChecks(config: CrewConfig): Promise<DoctorCheck[]> {
     "DASHSCOPE_API_KEY",
     "TOKENHUB_API_KEY",
   ];
-  const configuredKeys = keyNames.filter((name) => Boolean(process.env[name]));
+  const configuredKeys = keyNames.filter((name) =>
+    Boolean(config.projectEnv?.[name] || process.env[name]),
+  );
   checks.push({
     name: "model keys",
     ok: configuredKeys.length > 0,
-    detail: configuredKeys.length > 0 ? configuredKeys.join(", ") : "none set in .env",
+    detail: configuredKeys.length > 0
+      ? `${configuredKeys.join(", ")}${config.projectId ? " (project secrets/env)" : " (env/.env)"}`
+      : "none set in .env or project secrets",
   });
   checks.push({
     name: "models",
@@ -301,7 +330,24 @@ export async function main(
       check: { type: "string" },
       "run-dir": { type: "string" },
       port: { type: "string" },
+      project: { type: "string" },
       "dry-run": { type: "boolean" },
+      name: { type: "string" },
+      id: { type: "string" },
+      yes: { type: "boolean" },
+      force: { type: "boolean" },
+      "test-command": { type: "string" },
+      "typecheck-command": { type: "string" },
+      "coverage-command": { type: "string" },
+      "repair-check": { type: "string" },
+      "runs-dir": { type: "string" },
+      "sonar-project": { type: "string" },
+      "sonar-org": { type: "string" },
+      "sonar-host": { type: "string" },
+      "sonar-candidate-key": { type: "string" },
+      "no-branch-analysis": { type: "boolean" },
+      "github-enabled": { type: "boolean" },
+      "github-repo": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -312,14 +358,43 @@ export async function main(
     return 0;
   }
 
+  const projectFlags: ProjectCommandFlags = {
+    name: values.name,
+    id: values.id,
+    yes: values.yes,
+    force: values.force,
+    testCommand: values["test-command"],
+    typecheckCommand: values["typecheck-command"],
+    coverageCommand: values["coverage-command"],
+    repairCheck: values["repair-check"],
+    runsDir: values["runs-dir"],
+    sonarProject: values["sonar-project"],
+    sonarOrg: values["sonar-org"],
+    sonarHost: values["sonar-host"],
+    sonarCandidateKey: values["sonar-candidate-key"],
+    noBranchAnalysis: values["no-branch-analysis"],
+    githubEnabled: values["github-enabled"],
+    githubRepo: values["github-repo"],
+  };
+  if (command === "project") {
+    return runProjectCommand(positionals.slice(1), projectFlags);
+  }
+  if (command === "init") {
+    return initProjectCommand(positionals[1] ?? values.target ?? ".", projectFlags);
+  }
+
   const cliOverrides: Partial<CrewConfig> = {};
   if (values.hours) cliOverrides.hours = Number(values.hours);
   if (values.target) cliOverrides.targetDir = resolve(process.cwd(), values.target);
   if (values.models) cliOverrides.models = parseModels(values.models);
   if (values.check) cliOverrides.repairCheckCommand = values.check;
   if (values.port) cliOverrides.dashboardPort = Number(values.port);
+  if (values.project) cliOverrides.projectId = values.project;
   if (values["dry-run"]) cliOverrides.dryRun = true;
-  const config = loadConfig(mergeOverrides(overrides, cliOverrides));
+  const config = await loadConfigForProject(mergeOverrides(overrides, cliOverrides));
+  // The dashboard keeps per-project credentials out of its own process env:
+  // detached crews receive only the selected project's env overrides.
+  if (command !== "dashboard") applyConfigEnv(config);
   const runDir = values["run-dir"] ? resolve(process.cwd(), values["run-dir"]) : undefined;
 
   switch (command) {
@@ -370,13 +445,60 @@ export async function main(
       return requeue(config, taskArg, runDir);
     }
     case "dashboard": {
+      const defaultProjectId = config.projectId ?? "default";
+      const resolveProjectConfig = async (projectId: string): Promise<CrewConfig | null> => {
+        if (projectId === defaultProjectId) return config;
+        try {
+          return await loadConfigForProject({
+            root: config.root,
+            projectId: projectId === "default" ? "" : projectId,
+          });
+        } catch {
+          return null;
+        }
+      };
+      const listDashboardProjects = async (): Promise<DashboardProjectSummary[]> => {
+        const stored = await listStoredProjects().catch(() => []);
+        const entries: DashboardProjectSummary[] = stored.map((profile) => ({
+          id: profile.id,
+          name: profile.name,
+          targetDir: profile.targetDir,
+          stack: summarizeStack(profile.stack),
+          sonarProjectKey: profile.sonar.projectKey || undefined,
+        }));
+        if (!entries.some((entry) => entry.id === defaultProjectId)) {
+          entries.unshift({
+            id: defaultProjectId,
+            name: config.projectName || (config.projectId ? config.projectId : "Default (.env)"),
+            targetDir: config.targetDir,
+            stack: "configured from .env",
+            sonarProjectKey: config.sonar.projectKey,
+          });
+        }
+        if (!entries.some((entry) => entry.id === "default")) {
+          const base = await resolveProjectConfig("default");
+          if (base) {
+            entries.unshift({
+              id: "default",
+              name: "Default (.env)",
+              targetDir: base.targetDir,
+              stack: "configured from .env",
+              sonarProjectKey: base.sonar.projectKey,
+            });
+          }
+        }
+        return entries;
+      };
       const server = await startDashboard({
         runsDir: config.runsDir,
         port: config.dashboardPort,
         selectedRunDir: runDir,
         config,
+        listProjects: listDashboardProjects,
+        resolveProjectConfig,
       });
-      console.log(`NightCoke dashboard (loopback crew control room): ${server.url}`);
+      const projectLabel = config.projectId ? ` · project ${config.projectId}` : "";
+      console.log(`NightCoke dashboard (loopback crew control room${projectLabel}): ${server.url}`);
       return 0;
     }
     case "report": {

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { getProject, getProjectSecrets, MODEL_KEY_NAMES } from "./projects.js";
 import type { CrewConfig } from "../types.js";
 
 export const DEFAULT_PROTECTED_PATHS = [
@@ -72,12 +73,9 @@ export function parseModels(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
-  const root = resolve(overrides.root ?? readEnv("NIGHTCOKE_ROOT", process.cwd()));
-  loadDotEnv(root);
-
+function createBaseConfig(root: string): CrewConfig {
   const testCommand = readEnv("NIGHTCOKE_TEST_COMMAND", "npm test");
-  const config: CrewConfig = {
+  return {
     root,
     targetDir: resolve(root, readEnv("NIGHTCOKE_TARGET", "fixtures/demo-app")),
     runsDir: resolve(root, readEnv("NIGHTCOKE_RUNS_DIR", "runs")),
@@ -140,14 +138,110 @@ export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
       autoMerge: readAutoMerge(readEnv("NIGHTCOKE_AUTO_MERGE", "off")),
     },
   };
+}
 
+function mergeConfigOverrides(
+  base: CrewConfig,
+  overrides: Partial<CrewConfig>,
+): CrewConfig {
   return {
-    ...config,
+    ...base,
     ...overrides,
-    sonar: { ...config.sonar, ...(overrides.sonar ?? {}) },
-    tirion: { ...config.tirion, ...(overrides.tirion ?? {}) },
-    github: { ...config.github, ...(overrides.github ?? {}) },
+    sonar: { ...base.sonar, ...(overrides.sonar ?? {}) },
+    tirion: { ...base.tirion, ...(overrides.tirion ?? {}) },
+    github: { ...base.github, ...(overrides.github ?? {}) },
   };
+}
+
+export async function loadConfigForProject(
+  overrides: Partial<CrewConfig> = {},
+): Promise<CrewConfig> {
+  const root = resolve(overrides.root ?? readEnv("NIGHTCOKE_ROOT", process.cwd()));
+  loadDotEnv(root);
+  const config = createBaseConfig(root);
+
+  const projectId = (overrides.projectId ?? readEnv("NIGHTCOKE_PROJECT")).trim();
+  let withProject = config;
+  if (projectId) {
+    const profile = await getProject(projectId);
+    if (!profile) {
+      throw new Error(
+        `Unknown NightCoke project "${projectId}". Run \`pnpm project list\` or add it with \`pnpm project add <path>\`.`,
+      );
+    }
+    const secrets = await getProjectSecrets(projectId);
+    const projectEnv: Record<string, string> = {};
+    for (const name of MODEL_KEY_NAMES) {
+      const value = secrets.modelKeys[name];
+      if (value) projectEnv[name] = value;
+    }
+    withProject = {
+      ...config,
+      projectId: profile.id,
+      projectName: profile.name,
+      projectEnv,
+      targetDir: profile.targetDir,
+      runsDir: profile.runsDir,
+      testCommand: profile.testCommand || config.testCommand,
+      coverageCommand: profile.coverageCommand || config.coverageCommand,
+      typecheckCommand: profile.typecheckCommand,
+      repairCheckCommand: profile.repairCheckCommand || profile.testCommand || config.repairCheckCommand,
+      protectedPaths:
+        profile.protectedPaths && profile.protectedPaths.length > 0
+          ? profile.protectedPaths
+          : config.protectedPaths,
+      ...(profile.hours !== undefined ? { hours: profile.hours } : {}),
+      ...(profile.pollSeconds !== undefined ? { pollSeconds: profile.pollSeconds } : {}),
+      ...(profile.maxTasks !== undefined ? { maxTasks: profile.maxTasks } : {}),
+      ...(profile.maxAttempts !== undefined ? { maxAttempts: profile.maxAttempts } : {}),
+      ...(profile.watchDependencies !== undefined
+        ? { watchDependencies: profile.watchDependencies }
+        : {}),
+      ...(profile.watchRepair !== undefined ? { watchRepair: profile.watchRepair } : {}),
+      ...(profile.watchSonarIssues !== undefined
+        ? { watchSonarIssues: profile.watchSonarIssues }
+        : {}),
+      sonar: {
+        ...config.sonar,
+        hostUrl: trimTrailingSlashes(profile.sonar.hostUrl || config.sonar.hostUrl),
+        projectKey: profile.sonar.projectKey || config.sonar.projectKey,
+        candidateProjectKey: profile.sonar.candidateProjectKey || "",
+        organization: profile.sonar.organization || config.sonar.organization,
+        branch: profile.sonar.branch || "",
+        branchAnalysis: profile.sonar.branchAnalysis,
+        required: profile.sonar.required,
+        timeoutSeconds: profile.sonar.timeoutSeconds,
+        pollMs: profile.sonar.pollMs,
+        scannerCommand: profile.sonar.scannerCommand || config.sonar.scannerCommand,
+        token: secrets.sonarToken || config.sonar.token,
+      },
+      github: {
+        ...config.github,
+        enabled: profile.github.enabled,
+        repo: profile.github.repo || config.github.repo,
+        apiBase: profile.github.apiBase || config.github.apiBase,
+        baseBranch: profile.github.baseBranch || config.github.baseBranch,
+        watchPrs: profile.github.watchPrs,
+        prAuthors: profile.github.prAuthors.map((item) => item.toLowerCase()),
+        requireChecks: profile.github.requireChecks,
+        mergeMethod: profile.github.mergeMethod,
+        token: secrets.githubToken || config.github.token,
+      },
+    };
+  }
+  const merged = mergeConfigOverrides(withProject, overrides);
+  if (!merged.projectId) delete merged.projectId;
+  return merged;
+}
+
+/** Synchronous compatibility loader for env/default config (no project profile). */
+export function loadConfig(overrides: Partial<CrewConfig> = {}): CrewConfig {
+  const root = resolve(overrides.root ?? readEnv("NIGHTCOKE_ROOT", process.cwd()));
+  loadDotEnv(root);
+  if (overrides.projectId) {
+    throw new Error("Project profiles require loadConfigForProject (used by the CLI).");
+  }
+  return mergeConfigOverrides(createBaseConfig(root), overrides);
 }
 
 function readAutoMerge(value: string): "off" | "green" {

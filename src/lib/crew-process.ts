@@ -24,6 +24,7 @@ export interface CrewProcessInfo {
   hours?: number;
   target?: string;
   check?: string;
+  projectId?: string;
 }
 
 export interface CrewProcessRequest {
@@ -32,6 +33,7 @@ export interface CrewProcessRequest {
   target?: string;
   check?: string;
   dryRun?: boolean;
+  projectId?: string;
 }
 
 const MAX_PROCESSES = 3;
@@ -63,6 +65,7 @@ function buildCommand(entry: string, request: CrewProcessRequest): string[] {
   if (request.mode === "shift") args.push("run");
   else args.push(request.mode);
   if (request.hours && request.mode === "shift") args.push("--hours", String(request.hours));
+  if (request.projectId) args.push("--project", request.projectId);
   if (request.target) args.push("--target", request.target);
   if (request.check && request.mode === "repair") args.push("--check", request.check);
   if (request.dryRun) args.push("--dry-run");
@@ -141,14 +144,22 @@ async function loadFromDisk(root: string): Promise<CrewProcessInfo[]> {
   return out;
 }
 
-export async function crewProcessView(root: string, id?: string): Promise<{ processes: CrewProcessInfo[]; log: string }> {
+export async function crewProcessView(
+  root: string,
+  id?: string,
+  projectId?: string,
+): Promise<{ processes: CrewProcessInfo[]; log: string }> {
   const discovered = await loadFromDisk(root);
-  const processes = discovered
+  const all = discovered
     .concat([...registry.values()].map((entry) => entry.info))
-    .filter((info, index, all) => all.findIndex((other) => other.id === info.id) === index)
+    .filter((info, index, items) => items.findIndex((other) => other.id === info.id) === index)
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  const processes =
+    projectId === undefined
+      ? all
+      : all.filter((info) => (info.projectId ?? "default") === projectId);
   let log = "";
-  if (id) {
+  if (id && processes.some((info) => info.id === id)) {
     const entry = registry.get(id);
     if (entry) log = await tailLog(entry.logPath);
     else log = await tailLog(logPathFor(root, id));
@@ -156,11 +167,28 @@ export async function crewProcessView(root: string, id?: string): Promise<{ proc
   return { processes, log };
 }
 
+function secretRedactor(config: CrewConfig): (text: string) => string {
+  const values = [
+    ...Object.values(config.projectEnv ?? {}),
+    config.sonar.token,
+    config.github.token,
+  ].filter((value): value is string => Boolean(value && value.length >= 4));
+  return (text) => {
+    let out = redactText(text);
+    for (const value of values) out = out.split(value).join("••••••••");
+    return out;
+  };
+}
+
 export async function startCrewProcess(
   config: CrewConfig,
-  request: CrewProcessRequest,
+  rawRequest: CrewProcessRequest,
 ): Promise<CrewProcessInfo> {
   const root = config.root;
+  const request: CrewProcessRequest = {
+    ...rawRequest,
+    projectId: rawRequest.projectId ?? config.projectId,
+  };
   const discovered = await loadFromDisk(root);
   const inMemoryActive = [...registry.values()]
     .map((entry) => entry.info)
@@ -172,9 +200,14 @@ export async function startCrewProcess(
   if (active.length >= MAX_PROCESSES) {
     throw new Error(`a maximum of ${MAX_PROCESSES} crew processes may run at once`);
   }
-  const sameMode = active.find((info) => info.mode === request.mode);
+  const sameMode = active.find(
+    (info) =>
+      info.mode === request.mode &&
+      (info.projectId ?? "") === (request.projectId ?? ""),
+  );
   if (sameMode) {
-    throw new Error(`a ${request.mode} crew is already running (${sameMode.id})`);
+    const projectLabel = request.projectId ? ` for project ${request.projectId}` : "";
+    throw new Error(`a ${request.mode} crew is already running${projectLabel} (${sameMode.id})`);
   }
   await ensureDir(registryDir(root));
   const entry = process.env.NIGHTCOKE_CREW_ENTRY || (process.argv[1] ?? "");
@@ -191,29 +224,40 @@ export async function startCrewProcess(
     hours: request.mode === "shift" ? request.hours : undefined,
     target: request.target,
     check: request.check,
+    projectId: request.projectId,
   };
   const logPath = logPathFor(root, id);
   await persist(root, info);
 
   const loader = resolveLoader();
+  const redactForProject = secretRedactor(config);
+  const writeLog = (text: string) => {
+    void appendLog(logPath, redactForProject(text));
+  };
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(config.projectEnv ?? {}),
+  };
+  if (request.projectId) childEnv.NIGHTCOKE_PROJECT = request.projectId;
+  else delete childEnv.NIGHTCOKE_PROJECT;
   const child = spawn(process.execPath, [loader, ...command], {
     cwd: root,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env },
+    env: childEnv,
   });
   registry.set(id, { info, process: child, logPath });
   info.pid = child.pid ?? null;
   info.status = "running";
   await persist(root, info);
 
-  child.stdout?.on("data", (chunk: Buffer) => void appendLog(logPath, chunk.toString("utf8")));
-  child.stderr?.on("data", (chunk: Buffer) => void appendLog(logPath, chunk.toString("utf8")));
+  child.stdout?.on("data", (chunk: Buffer) => writeLog(chunk.toString("utf8")));
+  child.stderr?.on("data", (chunk: Buffer) => writeLog(chunk.toString("utf8")));
   child.on("error", (error) => {
     info.status = "stopped";
     info.stoppedAt = nowIso();
     info.exitError = error.message;
-    void appendLog(logPath, `[${nowIso()}] crew process error: ${error.message}\n`);
+    writeLog(`[${nowIso()}] crew process error: ${error.message}\n`);
     void persist(root, info);
   });
   child.on("exit", (code, signal) => {
@@ -221,8 +265,7 @@ export async function startCrewProcess(
     info.stoppedAt = nowIso();
     info.exitCode = code;
     if (signal) info.exitError = `terminated by ${signal}`;
-    void appendLog(
-      logPath,
+    writeLog(
       `[${nowIso()}] crew process exited code=${code ?? "?"} signal=${signal ?? "none"}\n`,
     );
     void persist(root, info);
@@ -235,11 +278,18 @@ export async function startCrewProcess(
   return info;
 }
 
-export async function stopCrewProcess(root: string, id: string): Promise<CrewProcessInfo> {
+export async function stopCrewProcess(
+  root: string,
+  id: string,
+  projectId?: string,
+): Promise<CrewProcessInfo> {
   const discovered = await loadFromDisk(root);
   const entry = registry.get(id);
   const info = entry?.info ?? discovered.find((item) => item.id === id);
   if (!info) throw new Error(`unknown crew process ${id}`);
+  if (projectId !== undefined && (info.projectId ?? "default") !== projectId) {
+    throw new Error(`unknown crew process ${id}`);
+  }
   if (info.stoppedAt) return info;
   const processHandle = entry?.process;
   if (processHandle) {

@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -476,6 +477,64 @@ describe("interactive dashboard", () => {
   });
 });
 
+describe("multi-project dashboard", () => {
+  it("switches projects, scopes actions, and never exposes secrets", async () => {
+    const fixture = await makeFixture();
+    const betaRuns = join(fixture.root, "beta-runs");
+    const betaRunDir = join(betaRuns, "run-beta");
+    const betaState = createState(fixture.app);
+    betaState.runId = "run-beta";
+    betaState.startedAt = "2026-12-20T01:00:00.000Z";
+    betaState.cycle = 1;
+    await saveState(betaRunDir, betaState);
+
+    const betaConfig: CrewConfig = {
+      ...fixture.config,
+      projectId: "beta",
+      projectName: "Beta App",
+      runsDir: betaRuns,
+      sonar: { ...fixture.config.sonar, token: "super-secret-sonar-token" },
+    };
+    const dash = await startDashboard({
+      runsDir: fixture.runsDir,
+      port: 0,
+      config: fixture.config,
+      listProjects: async () => [
+        { id: "default", name: "Default (.env)", targetDir: fixture.app },
+        { id: "beta", name: "Beta App", targetDir: fixture.app, stack: "TypeScript · pnpm" },
+      ],
+      resolveProjectConfig: (id: string) => (id === "beta" ? betaConfig : null),
+    });
+    dashboards.push(dash);
+
+    const payload = (await (await fetch(`${dash.url}api/run?project=beta`)).json()) as {
+      selected: string;
+      project: { id: string; name: string };
+      projects: Array<{ id: string; name: string }>;
+      state: { runId: string };
+    };
+    expect(payload.project).toMatchObject({ id: "beta", name: "Beta App" });
+    expect(payload.selected).toBe("run-beta");
+    expect(payload.state.runId).toBe("run-beta");
+    expect(payload.projects.map((project) => project.id)).toEqual(["default", "beta"]);
+    expect(JSON.stringify(payload)).not.toContain("super-secret-sonar-token");
+
+    expect((await fetch(`${dash.url}api/run?project=missing`)).status).toBe(404);
+    const unknown = await post(dash, "/api/control/auto-merge", { mode: "green", project: "missing" });
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toMatchObject({ error: "unknown project missing" });
+
+    const controlResponse = await post(dash, "/api/control/auto-merge", {
+      mode: "green",
+      project: "beta",
+    });
+    expect(controlResponse.status).toBe(200);
+    expect(existsSync(join(fixture.root, ".nightcoke", "projects", "beta", "control.json"))).toBe(true);
+    expect((await readControl(fixture.config)).autoMerge).toBe("off");
+    expect((await readControl(betaConfig)).autoMerge).toBe("green");
+  });
+});
+
 describe("interactive dashboard edge paths", () => {
   it("serves control metadata for an empty runs directory and rejects non-object JSON", async () => {
     const root = await tempDir("nightcoke-dashboard-empty-");
@@ -603,6 +662,8 @@ describe("redesigned crew control room UI", () => {
     }
     // Theme control with light/dark palettes and localStorage persistence.
     expect(html).toContain('id="themeToggle"');
+    expect(html).toContain('id="projectSelect"');
+    expect(html).toContain("nightcoke-project");
     expect(html).toContain(':root[data-theme="light"]');
     expect(html).toContain('localStorage.getItem("nightcoke-theme")');
     expect(html).toContain('document.documentElement.setAttribute("data-theme"');

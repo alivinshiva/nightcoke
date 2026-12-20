@@ -16,12 +16,31 @@ import {
   type CrewProcessInfo,
   type CrewProcessRequest,
 } from "../lib/crew-process.js";
+export interface DashboardProjectSummary {
+  id: string;
+  name: string;
+  targetDir: string;
+  stack?: string;
+  sonarProjectKey?: string;
+}
+
 export interface DashboardOptions {
   runsDir: string;
   port?: number;
   selectedRunDir?: string;
   /** When provided, enables authenticated local actions on the dashboard. */
   config?: CrewConfig;
+  /** Optional list of locally registered projects for the project switcher. */
+  listProjects?: () => Promise<DashboardProjectSummary[]> | DashboardProjectSummary[];
+  /** Resolve a registered project id to its full config (non-secret values only in responses). */
+  resolveProjectConfig?: (projectId: string) => Promise<CrewConfig | null> | CrewConfig | null;
+}
+
+interface DashboardContext {
+  config?: CrewConfig;
+  runsDir: string;
+  selectedRunDir?: string;
+  projectId?: string;
 }
 
 export interface DashboardServer {
@@ -119,17 +138,49 @@ async function readReport(runDir: string): Promise<string | null> {
   }
 }
 
-async function availableRuns(options: DashboardOptions) {
-  if (options.selectedRunDir) {
-    const dir = resolve(options.selectedRunDir);
+function activeProjectId(options: DashboardOptions): string {
+  return options.config?.projectId ?? "default";
+}
+
+async function resolveDashboardContext(
+  options: DashboardOptions,
+  requestedProject: string | null,
+): Promise<DashboardContext | null> {
+  if (!options.config) {
+    if (requestedProject && requestedProject !== "default") return null;
+    return { runsDir: options.runsDir, selectedRunDir: options.selectedRunDir };
+  }
+  const currentId = activeProjectId(options);
+  if (!requestedProject || requestedProject === currentId) {
+    return {
+      config: options.config,
+      runsDir: options.runsDir,
+      selectedRunDir: options.selectedRunDir,
+      projectId: currentId,
+    };
+  }
+  if (!options.resolveProjectConfig) return null;
+  const resolved = await options.resolveProjectConfig(requestedProject);
+  if (!resolved) return null;
+  return {
+    config: resolved,
+    runsDir: resolved.runsDir,
+    selectedRunDir: undefined,
+    projectId: resolved.projectId || requestedProject,
+  };
+}
+
+async function availableRuns(context: DashboardContext) {
+  if (context.selectedRunDir) {
+    const dir = resolve(context.selectedRunDir);
     const state = await loadState(dir);
     return state ? [{ dir, runId: state.runId, startedAt: state.startedAt, state }] : [];
   }
-  return listRuns(options.runsDir);
+  return listRuns(context.runsDir);
 }
 
-async function resolveRun(options: DashboardOptions, requestedRun: string | null) {
-  const runs = await availableRuns(options);
+async function resolveRun(context: DashboardContext, requestedRun: string | null) {
+  const runs = await availableRuns(context);
   return (
     (requestedRun ? runs.find((run) => run.runId === requestedRun) : null) ??
     runs.find((run) => requestedRun && basename(run.dir) === requestedRun) ??
@@ -138,9 +189,33 @@ async function resolveRun(options: DashboardOptions, requestedRun: string | null
   );
 }
 
-async function runPayload(options: DashboardOptions, requestedRun: string | null) {
-  const runs = await availableRuns(options);
-  const selected = await resolveRun(options, requestedRun);
+async function projectSummaries(
+  options: DashboardOptions,
+  context: DashboardContext,
+): Promise<DashboardProjectSummary[]> {
+  if (!context.config) return [];
+  const listed = options.listProjects ? await options.listProjects() : [];
+  if (listed.length > 0) return listed;
+  const id = context.projectId || activeProjectId(options);
+  return [
+    {
+      id,
+      name: context.config.projectName || (context.config.projectId ?? "Default (.env)"),
+      targetDir: context.config.targetDir,
+      sonarProjectKey: context.config.sonar.projectKey,
+    },
+  ];
+}
+
+async function runPayload(
+  options: DashboardOptions,
+  requestedRun: string | null,
+  requestedProject: string | null = null,
+) {
+  const context = await resolveDashboardContext(options, requestedProject);
+  if (!context) return null;
+  const runs = await availableRuns(context);
+  const selected = await resolveRun(context, requestedRun);
   const summaries = runs.map((run) => ({
     runId: run.runId,
     dir: run.dir,
@@ -152,43 +227,45 @@ async function runPayload(options: DashboardOptions, requestedRun: string | null
     pullRequests: run.state.pullRequests.length,
     handoffs: run.state.tasks.filter((task) => task.status === "needs_attention").length,
   }));
-  if (!selected) {
-    const base = { selected: null, runs: summaries, state: null, events: [], report: null };
-    if (!options.config) return base;
-    return {
-      ...base,
-      control: await readControl(options.config),
-      github: {
-        enabled: Boolean(options.config.github.enabled),
-        repo: options.config.github.repo || null,
-        autoMerge: (await readControl(options.config)).autoMerge,
-      },
-      crew: (await crewProcessView(options.config.root)).processes,
-    };
-  }
-  const payload: Record<string, unknown> = {
-    selected: selected.runId,
-    runs: summaries,
-    state: selected.state,
-    events: await readEvents(selected.dir),
-    report: await readReport(selected.dir),
+  const base = selected
+    ? {
+        selected: selected.runId,
+        runs: summaries,
+        state: selected.state,
+        events: await readEvents(selected.dir),
+        report: await readReport(selected.dir),
+      }
+    : { selected: null, runs: summaries, state: null, events: [], report: null };
+  if (!context.config) return base;
+  const config = context.config;
+  const control = await readControl(config);
+  const projects = await projectSummaries(options, context);
+  const project = {
+    id: context.projectId || activeProjectId(options),
+    name: config.projectName || (config.projectId ?? "Default (.env)"),
+    targetDir: config.targetDir,
+    sonarProjectKey: config.sonar.projectKey,
   };
-  if (options.config) {
-    const control = await readControl(options.config);
-    return {
-      ...payload,
-      control,
-      github: {
-        enabled: Boolean(options.config.github.enabled),
-        repo: options.config.github.repo || null,
-        baseBranch: options.config.github.baseBranch || null,
-        autoMerge: control.autoMerge,
-        mergeMethod: options.config.github.mergeMethod,
-      },
-      crew: (await crewProcessView(options.config.root)).processes,
-    };
-  }
-  return payload;
+  return {
+    ...base,
+    project,
+    projects,
+    control,
+    github: {
+      enabled: Boolean(config.github.enabled),
+      repo: config.github.repo || null,
+      baseBranch: config.github.baseBranch || null,
+      autoMerge: control.autoMerge,
+      mergeMethod: config.github.mergeMethod,
+    },
+    crew: (
+      await crewProcessView(
+        config.root,
+        undefined,
+        context.projectId || activeProjectId(options),
+      )
+    ).processes,
+  };
 }
 
 function actionLogger(options: DashboardOptions, runDir?: string, runId?: string): RunLogger {
@@ -205,8 +282,8 @@ async function handleAction(
   res: ServerResponse,
   pathname: string,
 ): Promise<void> {
-  const config = options.config;
-  if (!config) {
+  const baseConfig = options.config;
+  if (!baseConfig) {
     sendJson(res, 405, { error: "read-only dashboard" }, { allow: "GET" });
     return;
   }
@@ -240,6 +317,14 @@ async function handleAction(
     return;
   }
   const requestedRun = typeof body.run === "string" ? body.run : null;
+  const requestedProject =
+    typeof body.project === "string" && body.project.trim() ? body.project.trim() : null;
+  const context = await resolveDashboardContext(options, requestedProject);
+  if (!context || !context.config) {
+    sendJson(res, 404, { error: requestedProject ? `unknown project ${requestedProject}` : "no project config" });
+    return;
+  }
+  const config = context.config;
 
   if (pathname === "/api/crew/start") {
     const mode = body.mode === "once" || body.mode === "repair" || body.mode === "shift" ? body.mode : null;
@@ -253,6 +338,7 @@ async function handleAction(
       target: typeof body.target === "string" && body.target.trim() ? body.target.trim() : undefined,
       check: typeof body.check === "string" && body.check.trim() ? body.check.trim() : undefined,
       dryRun: body.dryRun === true,
+      projectId: config.projectId,
     };
     if (mode === "shift") {
       const hours = request.hours ?? config.hours;
@@ -281,6 +367,7 @@ async function handleAction(
       target: request.target ?? null,
       check: request.check ?? null,
       dryRun: request.dryRun ?? false,
+      projectId: request.projectId ?? null,
       pid: info.pid ?? null,
     });
     await logger.step(`Dashboard started a detached ${mode} crew (${info.id}).`, {
@@ -299,7 +386,11 @@ async function handleAction(
     }
     const logger = actionLogger(options);
     try {
-      const info = await stopCrewProcess(config.root, id);
+      const info = await stopCrewProcess(
+        config.root,
+        id,
+        context.projectId ?? config.projectId ?? "default",
+      );
       await logger.event("crew.stopped", { id, status: info.status });
       await logger.step(`Dashboard requested a graceful stop of crew ${id}.`, { id });
       sendJson(res, 200, { ok: true, process: info });
@@ -329,7 +420,7 @@ async function handleAction(
       sendJson(res, 400, { error: "task id is required" });
       return;
     }
-    const run = await resolveRun(options, requestedRun);
+    const run = await resolveRun(context, requestedRun);
     if (!run) {
       sendJson(res, 404, { error: "no run checkpoint found" });
       return;
@@ -376,7 +467,7 @@ async function handleAction(
       sendJson(res, 400, { error: "pr must be a positive pull request number" });
       return;
     }
-    const run = await resolveRun(options, requestedRun);
+    const run = await resolveRun(context, requestedRun);
     let state: CrewState | undefined;
     let runDir: string | undefined;
     if (run) {
@@ -440,21 +531,42 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
         return;
       }
       if (url.pathname === "/api/runs") {
-        const payload = await runPayload(options, null);
+        const payload = await runPayload(options, null, url.searchParams.get("project"));
+        if (!payload) {
+          sendJson(res, 404, { error: "unknown project" });
+          return;
+        }
         sendJson(res, 200, { runs: payload.runs });
         return;
       }
       if (url.pathname === "/api/run") {
-        const payload = await runPayload(options, url.searchParams.get("run"));
+        const payload = await runPayload(
+          options,
+          url.searchParams.get("run"),
+          url.searchParams.get("project"),
+        );
+        if (!payload) {
+          sendJson(res, 404, { error: "unknown project" });
+          return;
+        }
         sendJson(res, 200, payload);
         return;
       }
       if (url.pathname === "/api/crew") {
-        if (!options.config) {
+        const context = await resolveDashboardContext(options, url.searchParams.get("project"));
+        if (!context) {
+          sendJson(res, 404, { error: "unknown project" });
+          return;
+        }
+        if (!context.config) {
           sendJson(res, 405, { error: "read-only dashboard" }, { allow: "POST" });
           return;
         }
-        const view = await crewProcessView(options.config.root, url.searchParams.get("id") ?? undefined);
+        const view = await crewProcessView(
+          context.config.root,
+          url.searchParams.get("id") ?? undefined,
+          context.projectId ?? context.config.projectId ?? "default",
+        );
         sendJson(res, 200, view);
         return;
       }

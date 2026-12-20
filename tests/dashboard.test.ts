@@ -231,5 +231,6 @@ describe("morning dashboard", () => {
     expect(html).toContain("node.textContent = String(text)");
     expect(html).toContain('document.getElementById("report").textContent');
     expect(html).not.toContain("innerHTML");
+    expect(html).not.toContain('id="projectSelect"');
   });
 });

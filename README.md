@@ -65,6 +65,49 @@ pnpm install
 pnpm run doctor
 ```
 
+### Add your own repo as a project (guided setup)
+
+NightCoke runs against any local git checkout — you do not need to copy it into the target repo.
+Add a project once, answer the guided setup (or pass flags for automation), and NightCoke stores the
+profile and keys locally:
+
+```bash
+pnpm project detect /path/to/your/repo   # inspect stack, requirements, and key guide (writes nothing)
+pnpm project add /path/to/your/repo      # guided setup; keys are hidden while typing
+# non-interactive example (imports keys from env/.env; never pass secrets as CLI args):
+pnpm project add /path/to/your/repo --yes --id my-app \
+  --sonar-project my-sonar-key --sonar-org my-org \
+  --github-repo owner/my-app --github-enabled
+
+pnpm doctor --project my-app
+pnpm once --project my-app
+pnpm dashboard --project my-app
+```
+
+`project add` prints a quick overview before saving:
+
+- **Detected stack:** languages, package manager, frameworks, test/typecheck commands, git remote/branch, and Sonar settings — read from `package.json`, lockfiles, `tsconfig`, `sonar-project.properties`, source extensions, and git metadata. Detection never executes the target.
+- **Requirements:** Node.js 22.18+, git checkout, test command, Tirion/Omega on `PATH`, a model provider key, SonarQube token/key/organization, and optional GitHub token/repo.
+- **Scope note:** automatic dependency upgrades are currently Node.js/npm-oriented; repair checks and SonarQube tasks work for other stacks once a check/scanner is configured.
+
+**Local key storage:** profiles live in `~/.config/nightcoke/projects.json`; keys live separately in
+`~/.config/nightcoke/secrets.json` (override with `NIGHTCOKE_HOME`). The directory is chmod `0700`
+and files are chmod `0600`, outside the target repo and NightCoke's git tree. Secrets are never
+printed in full, logged, or returned by the dashboard API. `pnpm project list` and `pnpm project show <id>`
+only report whether a key is configured. `pnpm project remove <id>` removes the profile and its local secrets.
+
+### Manage multiple projects in the dashboard
+
+When started with config, the dashboard shows a **Project** selector; switching projects reloads that
+project's runs, controls, and crew launcher. Each project gets its own runs directory, auto-merge
+control state, and requeue channel; detached crews include `--project <id>` and keep their project's
+keys in their own process environment. The dashboard never embeds secrets in the page or API payload.
+
+```bash
+pnpm dashboard                    # default project plus any added projects in the selector
+pnpm dashboard --project my-app   # open focused on a registered project
+```
+
 ### Run one cycle
 
 ```bash
@@ -226,6 +269,7 @@ The harness sets up its own target repo + bare origin, local fake GitHub and Son
 | Command | Purpose |
 |---|---|
 | `pnpm run doctor` | Check keys, Tirion/Omega, git, target, SonarQube config |
+| `pnpm project detect <path>` | Detect stack, show requirements + key-storage guide |
 | `pnpm status` | Show checkpoint summary |
 | `pnpm once` | One full crew cycle |
 | `pnpm night-shift` | Unattended run (`NIGHTCOKE_HOURS`, default 6) |

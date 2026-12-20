@@ -20,6 +20,8 @@
     "repair": "tsx src/index.ts repair",
     "requeue": "tsx src/index.ts requeue",
     "dashboard": "tsx src/index.ts dashboard",
+    "project": "tsx src/index.ts project",
+    "init-project": "tsx src/index.ts init",
     "report": "tsx src/index.ts report",
     "reset": "tsx src/index.ts reset",
     "sonar": "npx --yes @sonar/scan",

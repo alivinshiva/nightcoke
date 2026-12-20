@@ -18,7 +18,7 @@ function escapeAttribute(value: string): string {
  * this part; interactive mode appends the control wiring below it.
  */
 const BASE_SCRIPT = `
-  var state = { selected: null, filter: "all", prFilter: "all", data: null, busy: false, busyAction: null, toastTimer: null, crewId: null, refreshMs: 3000, timer: null, expanded: {} };
+  var state = { selected: null, project: null, filter: "all", prFilter: "all", data: null, busy: false, busyAction: null, toastTimer: null, crewId: null, refreshMs: 3000, timer: null, expanded: {} };
   var interactive = __INTERACTIVE__;
   var tokenMeta = document.querySelector('meta[name="nightcoke-token"]');
   var actionToken = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
@@ -660,11 +660,43 @@ const BASE_SCRIPT = `
       select.dataset.signature = signature;
     }
     select.value = current;
+    var projectSelect = document.getElementById("projectSelect");
+    if (projectSelect && data.projects) {
+      var projectSignature = data.projects.map(function (p) {
+        return [p.id, p.name, p.targetDir || "", p.stack || ""].join("|");
+      }).join("\\n");
+      if (projectSelect.dataset.signature !== projectSignature) {
+        projectSelect.replaceChildren();
+        data.projects.forEach(function (project) {
+          var option = document.createElement("option");
+          option.value = project.id;
+          option.textContent = project.name + (project.stack ? " · " + project.stack : "");
+          projectSelect.appendChild(option);
+        });
+        projectSelect.dataset.signature = projectSignature;
+      }
+      if (data.project && data.project.id) {
+        state.project = data.project.id;
+        try { localStorage.setItem("nightcoke-project", state.project); } catch (error) {}
+      }
+      projectSelect.value = state.project || "";
+    }
+    var targetInput = document.getElementById("crewTarget");
+    if (targetInput && data.project && data.project.targetDir && !targetInput.value) {
+      targetInput.placeholder = data.project.targetDir;
+    }
   }
   async function refresh() {
     try {
-      var query = state.selected ? "?run=" + encodeURIComponent(state.selected) : "";
-      var response = await fetch("/api/run" + query);
+      var params = [];
+      if (state.selected) params.push("run=" + encodeURIComponent(state.selected));
+      if (state.project) params.push("project=" + encodeURIComponent(state.project));
+      var response = await fetch("/api/run" + (params.length ? "?" + params.join("&") : ""));
+      if (response.status === 404 && state.project) {
+        state.project = null;
+        try { localStorage.removeItem("nightcoke-project"); } catch (error) {}
+        return refresh();
+      }
       if (!response.ok) throw new Error("HTTP " + response.status);
       state.data = await response.json();
       render();
@@ -675,7 +707,9 @@ const BASE_SCRIPT = `
   }
   async function refreshCrewLog(id) {
     try {
-      var response = await fetch("/api/crew?id=" + encodeURIComponent(id));
+      var query = "?id=" + encodeURIComponent(id);
+      if (state.project) query += "&project=" + encodeURIComponent(state.project);
+      var response = await fetch("/api/crew" + query);
       if (!response.ok) return;
       var view = await response.json();
       var pre = document.querySelector('[data-crew-log="' + id + '"]');
@@ -723,6 +757,9 @@ const BASE_SCRIPT = `
   }
   async function postAction(path, payload, successMessage, actionKey) {
     if (state.busy) return;
+    if (payload && typeof payload === "object" && state.project && !payload.project) {
+      payload.project = state.project;
+    }
     state.busy = true;
     state.busyAction = actionKey || "action";
     setBusyIndicator(true, busyLabelFor(state.busyAction));
@@ -759,6 +796,22 @@ const BASE_SCRIPT = `
  * requeue, merge, expand/collapse, tracer refresh and tab badges.
  */
 const INTERACTIVE_SCRIPT = `
+  try {
+    var savedProject = localStorage.getItem("nightcoke-project");
+    if (savedProject) state.project = savedProject;
+  } catch (error) {}
+  var projectSelectEl = document.getElementById("projectSelect");
+  if (projectSelectEl) {
+    projectSelectEl.addEventListener("change", function () {
+      state.project = projectSelectEl.value || null;
+      try {
+        if (state.project) localStorage.setItem("nightcoke-project", state.project);
+      } catch (error) {}
+      state.selected = null;
+      state.expanded = {};
+      refresh();
+    });
+  }
   function applyTheme() {
     var saved = localStorage.getItem("nightcoke-theme") || "dark";
     document.documentElement.setAttribute("data-theme", saved === "light" ? "light" : "dark");
@@ -815,7 +868,7 @@ const INTERACTIVE_SCRIPT = `
     procs.forEach(function (proc) {
       var card = el("div", "proc-card");
       var row = el("div", "row");
-      row.appendChild(el("strong", "", proc.mode + " crew"));
+      row.appendChild(el("strong", "", (proc.projectId ? proc.projectId + " · " : "") + proc.mode + " crew"));
       row.appendChild(el("span", statusPill(proc.status), proc.status));
       if (proc.pid) row.appendChild(el("span", "muted mono", "pid " + proc.pid));
       row.appendChild(el("span", "muted mono", "since " + proc.startedAt));
@@ -1475,6 +1528,7 @@ ${tokenMeta}
       <span class="brand-sub">· ${modeLabel}</span>
     </div>
     <div class="topbar-tools">
+      ${interactive ? `<span class="tool" id="projectTool"><label for="projectSelect">Project</label><select id="projectSelect"></select></span>` : ""}
       <span class="tool"><label for="runSelect">Run</label><select id="runSelect"></select></span>
       ${interactive ? `<span class="tool"><label for="refreshSelect">Refresh</label>
       <select id="refreshSelect">
