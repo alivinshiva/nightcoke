@@ -18,7 +18,7 @@ function escapeAttribute(value: string): string {
  * this part; interactive mode appends the control wiring below it.
  */
 const BASE_SCRIPT = `
-  var state = { selected: null, filter: "all", data: null, busy: false, crewId: null, refreshMs: 3000, timer: null, expanded: {} };
+  var state = { selected: null, filter: "all", prFilter: "all", data: null, busy: false, busyAction: null, toastTimer: null, crewId: null, refreshMs: 3000, timer: null, expanded: {} };
   var interactive = __INTERACTIVE__;
   var tokenMeta = document.querySelector('meta[name="nightcoke-token"]');
   var actionToken = tokenMeta ? tokenMeta.getAttribute("content") || "" : "";
@@ -80,10 +80,29 @@ const BASE_SCRIPT = `
     Array.prototype.forEach.call(document.querySelectorAll(".view"), function (sec) {
       sec.classList.toggle("active", sec.id === "view-" + name);
     });
+    try { localStorage.setItem("nightcoke-view", name); } catch (error) {}
   }
   Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (tab) {
     tab.addEventListener("click", function () { activateView(tab.dataset.view); });
   });
+  try {
+    var savedView = localStorage.getItem("nightcoke-view");
+    if (savedView && document.getElementById("view-" + savedView)) activateView(savedView);
+  } catch (error) {}
+  var prFilterBar = document.getElementById("prFilters");
+  if (prFilterBar) {
+    prFilterBar.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.closest) return;
+      var filterButton = target.closest("[data-pr-filter]");
+      if (!filterButton) return;
+      state.prFilter = filterButton.dataset.prFilter || "all";
+      Array.prototype.forEach.call(prFilterBar.querySelectorAll("[data-pr-filter]"), function (button) {
+        button.classList.toggle("active", button === filterButton);
+      });
+      if (state.data) renderPullRequests(state.data);
+    });
+  }
   var glanceRoot = document.getElementById("glance");
   if (glanceRoot) {
     glanceRoot.addEventListener("click", function (event) {
@@ -93,12 +112,154 @@ const BASE_SCRIPT = `
       if (node && glanceRoot.contains(node)) activateView(node.dataset.view);
     });
   }
+  function appendInline(parent, text) {
+    var value = String(text === undefined || text === null ? "" : text);
+    var pattern = /(\\*\\*[^*]+\\*\\*|\`[^\`]+\`|\\[[^\\]]+\\]\\([^)]+\\)|https?:\\/\\/[^\\s)]+)/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(value)) !== null) {
+      if (match.index > last) parent.appendChild(document.createTextNode(value.slice(last, match.index)));
+      var token = match[0];
+      if (token.indexOf("**") === 0) {
+        parent.appendChild(el("strong", "", token.slice(2, -2)));
+      } else if (token.charAt(0) === "\`") {
+        parent.appendChild(el("code", "", token.slice(1, -1)));
+      } else if (token.charAt(0) === "[") {
+        var md = token.match(/^\\[([^\\]]+)\\]\\(([^)]+)\\)$/);
+        if (md && /^https?:\\/\\//i.test(md[2])) {
+          var anchor = el("a", "", md[1]);
+          anchor.href = md[2];
+          anchor.target = "_blank";
+          anchor.rel = "noreferrer";
+          parent.appendChild(anchor);
+        } else if (md) {
+          parent.appendChild(document.createTextNode(md[1]));
+        }
+      } else {
+        var url = token.replace(/[.,;:]+$/, "");
+        var trail = token.slice(url.length);
+        var link = el("a", "md-url", url);
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        parent.appendChild(link);
+        if (trail) parent.appendChild(document.createTextNode(trail));
+      }
+      last = match.index + token.length;
+    }
+    if (last < value.length) parent.appendChild(document.createTextNode(value.slice(last)));
+  }
+  function renderMarkdown(root, source) {
+    root.replaceChildren();
+    var lines = String(source || "").replace(/\\r\\n?/g, "\\n").split("\\n");
+    var i = 0;
+    var currentList = null;
+    function closeList() { currentList = null; }
+    while (i < lines.length) {
+      var line = lines[i];
+      if (/^\\s*\`\`\`/.test(line)) {
+        closeList();
+        var codeLines = [];
+        i += 1;
+        while (i < lines.length && !/^\\s*\`\`\`/.test(lines[i])) { codeLines.push(lines[i]); i += 1; }
+        i += 1;
+        root.appendChild(el("pre", "md-code", codeLines.join("\\n")));
+        continue;
+      }
+      if (/^\\s*\\|/.test(line) && i + 1 < lines.length && /^\\s*\\|?\\s*:?-{2,}/.test(lines[i + 1])) {
+        closeList();
+        var table = el("table", "md-table");
+        var headers = line.trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map(function (cell) { return cell.trim(); });
+        var thead = el("thead");
+        var headRow = el("tr");
+        headers.forEach(function (cell) {
+          var th = el("th");
+          appendInline(th, cell);
+          headRow.appendChild(th);
+        });
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+        var tbody = el("tbody");
+        i += 2;
+        while (i < lines.length && /^\\s*\\|/.test(lines[i])) {
+          var cells = lines[i].trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map(function (cell) { return cell.trim(); });
+          var row = el("tr");
+          cells.forEach(function (cell) {
+            var td = el("td");
+            appendInline(td, cell);
+            row.appendChild(td);
+          });
+          tbody.appendChild(row);
+          i += 1;
+        }
+        table.appendChild(tbody);
+        root.appendChild(table);
+        continue;
+      }
+      var heading = line.match(/^(#{1,4})\\s+(.*)$/);
+      if (heading) {
+        closeList();
+        var level = heading[1].length;
+        var headingEl = document.createElement("h" + level);
+        headingEl.className = "md-h md-h" + level;
+        appendInline(headingEl, heading[2].trim());
+        root.appendChild(headingEl);
+        i += 1;
+        continue;
+      }
+      var listItem = line.match(/^(\\s*)[-*]\\s+(.*)$/);
+      if (listItem) {
+        if (!currentList) {
+          currentList = el("ul", "md-list");
+          root.appendChild(currentList);
+        }
+        var item = el("li", listItem[1].length >= 2 ? "md-sub" : "");
+        appendInline(item, listItem[2]);
+        currentList.appendChild(item);
+        i += 1;
+        continue;
+      }
+      if (!line.trim()) { closeList(); i += 1; continue; }
+      if (/^\\s*-{3,}\\s*$/.test(line)) {
+        closeList();
+        root.appendChild(el("hr", "md-hr"));
+        i += 1;
+        continue;
+      }
+      closeList();
+      var paraLines = [line];
+      i += 1;
+      while (i < lines.length && lines[i].trim() && !/^(#{1,4})\\s+/.test(lines[i]) && !/^(\\s*)[-*]\\s+/.test(lines[i]) && !/^\\s*\\|/.test(lines[i]) && !/^\\s*\`\`\`/.test(lines[i])) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      var para = el("p", "md-p");
+      appendInline(para, paraLines.join(" "));
+      root.appendChild(para);
+    }
+    if (!root.childNodes.length) root.appendChild(el("div", "empty", "No morning report yet."));
+  }
+  function prMatchesFilter(pr, filter) {
+    if (!filter || filter === "all") return true;
+    var decision = String(pr.mergeDecision || "");
+    var isOpen = (pr.state || "open") === "open";
+    if (filter === "ready") return isOpen && decision.indexOf("ready") === 0;
+    if (filter === "merged") return pr.state === "merged" || decision.indexOf("merged") === 0;
+    if (filter === "waiting") return decision.indexOf("waiting") === 0;
+    if (filter === "blocked") return /^(blocked|not watched|draft)/.test(decision);
+    if (filter === "closed") return pr.state === "closed" && decision.indexOf("merged") !== 0;
+    return true;
+  }
   function renderPullRequests(data) {
     var root = document.getElementById("pullRequests");
     root.replaceChildren();
     var st = data.state;
-    var prs = st && st.pullRequests ? st.pullRequests : [];
-    if (!prs.length) { root.appendChild(el("div", "empty", "No watched pull requests yet.")); return; }
+    var allPrs = st && st.pullRequests ? st.pullRequests : [];
+    var prs = allPrs.filter(function (pr) { return prMatchesFilter(pr, state.prFilter); });
+    var countEl = document.getElementById("prFilterCount");
+    if (countEl) countEl.textContent = allPrs.length ? prs.length + " of " + allPrs.length : "";
+    if (!allPrs.length) { root.appendChild(el("div", "empty", "No watched pull requests yet.")); return; }
+    if (!prs.length) { root.appendChild(el("div", "empty", "No pull requests match this filter.")); return; }
     prs.forEach(function (pr) {
       var item = el("div", "item");
       var row = el("div", "row");
@@ -109,9 +270,11 @@ const BASE_SCRIPT = `
       var decisionClass = /^blocked|^draft|^not watched/.test(decision) ? "pill bad" : (/^merged/.test(decision) ? "pill ok" : "pill warn");
       row.appendChild(el("span", decisionClass, decision || "observed"));
       if (interactive && pr.state === "open" && decision.indexOf("ready") === 0) {
-        var mergeButton = el("button", "btn actions", "Merge PR #" + pr.number);
+        var merging = state.busyAction === "merge:" + pr.number;
+        var mergeButton = el("button", "btn actions" + (merging ? " busy" : ""), merging ? "⏳ Merging…" : "Merge PR #" + pr.number);
         mergeButton.type = "button";
         mergeButton.dataset.merge = String(pr.number);
+        mergeButton.disabled = state.busy;
         row.appendChild(mergeButton);
       }
       item.appendChild(row);
@@ -154,9 +317,12 @@ const BASE_SCRIPT = `
       row.appendChild(el("strong", "", task.name));
       row.appendChild(el("span", statusPill(task.status), task.status));
       if (interactive) {
-        var requeueButton = el("button", "btn actions", "Requeue");
+        var requeuing = state.busyAction === "requeue:" + task.id;
+        var requeueButton = el("button", "btn actions" + (requeuing ? " busy" : ""), requeuing ? "⏳ Requeue…" : "Requeue");
         requeueButton.type = "button";
         requeueButton.dataset.requeue = task.id;
+        requeueButton.disabled = state.busy;
+        requeueButton.title = "Requeue: clear this handoff and retry the task from the current codebase with fresh attempts.";
         row.appendChild(requeueButton);
       }
       item.appendChild(row);
@@ -174,11 +340,13 @@ const BASE_SCRIPT = `
   }
   function renderTaskItem(task, events) {
     var item = el("div", "item " + String(task.status || ""));
+    var intaskOpen = Boolean(state.expanded[task.id]);
     var head = el("div", "item-head");
     if (interactive) {
-      var toggle = el("button", "toggle", "▸");
+      var toggle = el("button", "toggle", intaskOpen ? "▾" : "▸");
       toggle.type = "button";
       toggle.dataset.toggle = task.id;
+      toggle.title = intaskOpen ? "Collapse details" : "Expand details";
       head.appendChild(toggle);
     }
     head.appendChild(el("strong", "", task.name));
@@ -188,13 +356,16 @@ const BASE_SCRIPT = `
     head.appendChild(el("span", "muted mono", task.current + " -> " + task.latest));
     head.appendChild(el("span", "muted mono", "attempts=" + task.attempts));
     if (interactive && task.status === "needs_attention") {
-      var requeueButton = el("button", "btn", "Requeue");
+      var requeuing = state.busyAction === "requeue:" + task.id;
+      var requeueButton = el("button", "btn" + (requeuing ? " busy" : ""), requeuing ? "⏳ Requeue…" : "Requeue");
       requeueButton.type = "button";
       requeueButton.dataset.requeue = task.id;
+      requeueButton.disabled = state.busy;
+      requeueButton.title = "Requeue: clear this handoff and retry the task from the current codebase with fresh attempts.";
       head.appendChild(requeueButton);
     }
     item.appendChild(head);
-    var detailsBox = el("div", "item-details collapsed");
+    var detailsBox = el("div", state.expanded[task.id] ? "item-details" : "item-details collapsed");
     detailsBox.dataset.details = task.id;
     var details = [];
     if (task.reason) details.push("reason: " + task.reason);
@@ -463,7 +634,14 @@ const BASE_SCRIPT = `
     renderTracer(data);
     renderChanges(data);
     renderTimeline(data);
-    document.getElementById("report").textContent = data.report || "No morning report yet.";
+    var reportNode = document.getElementById("report");
+    if (reportNode) {
+      if (data.report) {
+        renderMarkdown(reportNode, data.report);
+      } else {
+        document.getElementById("report").textContent = "No morning report yet.";
+      }
+    }
     document.getElementById("live").textContent = "updated " + new Date().toLocaleTimeString();
     var select = document.getElementById("runSelect");
     var options = data.runs || [];
@@ -508,15 +686,47 @@ const BASE_SCRIPT = `
       }
     } catch (error) {}
   }
+  function setBusyIndicator(active, label) {
+    var indicator = document.getElementById("busyIndicator");
+    if (indicator) {
+      indicator.style.display = active ? "inline-flex" : "none";
+      var labelNode = document.getElementById("busyLabel");
+      if (labelNode) labelNode.textContent = label || "Working…";
+    }
+    var startButton = document.getElementById("crewStart");
+    if (startButton) {
+      startButton.disabled = Boolean(state.busy);
+      startButton.textContent = state.busyAction === "crew-start" ? "⏳ Starting…" : "Start crew";
+    }
+  }
+  function busyLabelFor(actionKey) {
+    if (actionKey === "crew-start") return "Starting crew…";
+    if (actionKey === "auto-merge") return "Updating auto-merge…";
+    if (actionKey && actionKey.indexOf("requeue:") === 0) return "Requeueing task…";
+    if (actionKey && actionKey.indexOf("merge:") === 0) return "Merging pull request…";
+    if (actionKey && actionKey.indexOf("crew-stop:") === 0) return "Stopping crew…";
+    return "Working…";
+  }
   function setActionStatus(message, isError) {
     var node = document.getElementById("actionStatus");
-    if (!node) return;
-    node.textContent = message;
-    node.className = isError ? "detail error" : "detail";
+    if (node) {
+      node.textContent = message;
+      node.className = isError ? "detail error" : "detail";
+    }
+    var toast = document.getElementById("toast");
+    if (toast) {
+      toast.textContent = message;
+      toast.className = "toast show" + (isError ? " error" : "");
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(function () { toast.className = "toast"; }, 4500);
+    }
   }
-  async function postAction(path, payload, successMessage) {
+  async function postAction(path, payload, successMessage, actionKey) {
     if (state.busy) return;
     state.busy = true;
+    state.busyAction = actionKey || "action";
+    setBusyIndicator(true, busyLabelFor(state.busyAction));
+    if (state.data) render();
     setActionStatus("Working…", false);
     try {
       var response = await fetch(path, {
@@ -533,6 +743,9 @@ const BASE_SCRIPT = `
       setActionStatus(String(error.message || error), true);
     } finally {
       state.busy = false;
+      state.busyAction = null;
+      setBusyIndicator(false);
+      if (state.data) render();
     }
   }
   document.getElementById("runSelect").addEventListener("change", function (event) {
@@ -585,6 +798,8 @@ const INTERACTIVE_SCRIPT = `
     if (off && green) {
       off.classList.toggle("active", mode === "off");
       green.classList.toggle("active", mode === "green");
+      off.disabled = state.busy;
+      green.disabled = state.busy;
       document.getElementById("autoMergeState").textContent = mode;
       document.getElementById("autoMergeState").className = "pill " + (mode === "green" ? "warn" : "");
     }
@@ -609,9 +824,11 @@ const INTERACTIVE_SCRIPT = `
       if (proc.exitCode !== undefined && proc.exitCode !== null) row.appendChild(el("span", "pill", "exit " + proc.exitCode));
       if (proc.exitError) row.appendChild(el("span", "pill bad", proc.exitError));
       if (proc.status !== "stopped") {
-        var stopButton = el("button", "btn actions", "Stop");
+        var stopping = state.busyAction === "crew-stop:" + proc.id;
+        var stopButton = el("button", "btn actions" + (stopping ? " busy" : ""), stopping ? "⏳ Stopping…" : "Stop");
         stopButton.type = "button";
         stopButton.dataset.crewStop = proc.id;
+        stopButton.disabled = state.busy;
         row.appendChild(stopButton);
       }
       card.appendChild(row);
@@ -660,14 +877,14 @@ const INTERACTIVE_SCRIPT = `
         payload.check = check || undefined;
       }
       if (document.getElementById("crewDryRun").checked) payload.dryRun = true;
-      postAction("/api/crew/start", payload, "Crew started.");
+      postAction("/api/crew/start", payload, "Crew started.", "crew-start");
     });
     var crewList = document.getElementById("crewProcesses");
     if (crewList) {
       crewList.addEventListener("click", function (event) {
         var target = event.target;
         if (!target || !target.dataset) return;
-        if (target.dataset.crewStop) postAction("/api/crew/stop", { id: target.dataset.crewStop }, "Stopping crew " + target.dataset.crewStop + ".");
+        if (target.dataset.crewStop) postAction("/api/crew/stop", { id: target.dataset.crewStop }, "Stopped crew " + target.dataset.crewStop + ".", "crew-stop:" + target.dataset.crewStop);
         if (target.dataset.crewLog) { state.crewId = target.dataset.crewLog; refreshCrewLog(state.crewId); }
       });
     }
@@ -677,14 +894,14 @@ const INTERACTIVE_SCRIPT = `
     controls.addEventListener("click", function (event) {
       var target = event.target;
       if (!target || !target.dataset || !target.dataset.autoMerge) return;
-      postAction("/api/control/auto-merge", { mode: target.dataset.autoMerge }, "Auto-merge set to " + target.dataset.autoMerge + ".");
+      postAction("/api/control/auto-merge", { mode: target.dataset.autoMerge }, "Auto-merge set to " + target.dataset.autoMerge + ".", "auto-merge");
     });
   }
   document.getElementById("handoffs").addEventListener("click", function (event) {
     var target = event.target;
     if (!target || !target.dataset || !target.dataset.requeue) return;
     var run = state.data && state.data.selected ? state.data.selected : null;
-    postAction("/api/requeue", { task: target.dataset.requeue, run: run }, "Requeued " + target.dataset.requeue + ".");
+    postAction("/api/requeue", { task: target.dataset.requeue, run: run }, "Requeued " + target.dataset.requeue + ".", "requeue:" + target.dataset.requeue);
   });
   document.getElementById("changes").addEventListener("click", function (event) {
     var target = event.target;
@@ -699,14 +916,14 @@ const INTERACTIVE_SCRIPT = `
     }
     if (target.dataset.requeue) {
       var run = state.data && state.data.selected ? state.data.selected : null;
-      postAction("/api/requeue", { task: target.dataset.requeue, run: run }, "Requeued " + target.dataset.requeue + ".");
+      postAction("/api/requeue", { task: target.dataset.requeue, run: run }, "Requeued " + target.dataset.requeue + ".", "requeue:" + target.dataset.requeue);
     }
   });
   document.getElementById("pullRequests").addEventListener("click", function (event) {
     var target = event.target;
     if (!target || !target.dataset || !target.dataset.merge) return;
     var run = state.data && state.data.selected ? state.data.selected : null;
-    postAction("/api/merge", { pr: Number(target.dataset.merge), run: run }, "Merged PR #" + target.dataset.merge + ".");
+    postAction("/api/merge", { pr: Number(target.dataset.merge), run: run }, "Merged PR #" + target.dataset.merge + ".", "merge:" + target.dataset.merge);
   });
   ["issueRefresh", "depRefresh"].forEach(function (id) {
     var node = document.getElementById(id);
@@ -803,13 +1020,21 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
     : "";
 
   const prSection = `  <section id="view-prs" class="view panel">
-    <div class="panel-head"><h3>Pull requests</h3></div>
+    <div class="panel-head"><h3>Pull requests</h3><span id="prFilterCount" class="hint"></span></div>
+    <div id="prFilters" class="filters">
+      <button data-pr-filter="all" class="seg active" type="button">All</button>
+      <button data-pr-filter="ready" class="seg" type="button">Ready to merge</button>
+      <button data-pr-filter="merged" class="seg" type="button">Merged</button>
+      <button data-pr-filter="waiting" class="seg" type="button">Waiting</button>
+      <button data-pr-filter="blocked" class="seg" type="button">Blocked</button>
+      <button data-pr-filter="closed" class="seg" type="button">Closed</button>
+    </div>
     <div id="pullRequests"><div class="empty">No watched pull requests yet.</div></div>
   </section>
 `;
 
   const handoffSection = `  <section id="view-handoffs" class="view panel">
-    <div class="panel-head"><h3>Needs a human</h3></div>
+    <div class="panel-head"><h3>Needs a human</h3><span class="hint">Requeue clears the handoff and retries the task from the current codebase with fresh attempts.</span></div>
     <div id="handoffs"><div class="empty">No handoffs needing review.</div></div>
   </section>
 `;
@@ -857,7 +1082,7 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
 
   const reportSection = `  <section id="view-report" class="view panel">
     <div class="panel-head"><h3>Morning report</h3></div>
-    <pre id="report" class="pre">No morning report yet.</pre>
+    <div id="report" class="report-md"><div class="empty">No morning report yet.</div></div>
   </section>
 `;
 
@@ -1191,6 +1416,30 @@ ${tokenMeta}
   .sonar-embed { margin-top:12px; border:1px solid var(--md-outline-variant); border-radius:var(--md-r-m); overflow:hidden; }
   .sonar-embed .embed-bar { display:flex; align-items:center; gap:8px; padding:8px 12px; font-size:11.5px; color:var(--md-on-surface-variant); background:var(--md-surface-container); border-bottom:1px solid var(--md-outline-variant); }
   .sonar-embed iframe { width:100%; height:400px; border:0; display:block; background:#fff; }
+  /* ---- Busy indicator, toast and markdown report ---- */
+  .busy-indicator { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:var(--md-primary); }
+  .spinner { width:13px; height:13px; border:2px solid color-mix(in srgb, var(--md-primary) 25%, transparent); border-top-color:var(--md-primary); border-radius:50%; display:inline-block; animation:md-spin .8s linear infinite; }
+  @keyframes md-spin { to { transform:rotate(360deg); } }
+  .btn.busy { opacity:.78; cursor:progress; }
+  .toast { position:fixed; right:20px; bottom:20px; max-width:440px; padding:10px 14px; border-radius:12px; background:var(--md-surface-high); color:var(--md-on-surface); border:1px solid var(--md-outline-variant); box-shadow:var(--md-shadow-2); font-size:13px; opacity:0; transform:translateY(8px); pointer-events:none; transition:opacity .15s, transform .15s; z-index:60; }
+  .toast.show { opacity:1; transform:none; }
+  .toast.error { border-color:var(--md-error); color:var(--md-error); }
+  .report-md { color:var(--md-on-surface); font-size:13px; line-height:1.6; max-height:640px; overflow:auto; padding:4px 2px; }
+  .report-md .md-h { margin:18px 0 8px; line-height:1.3; color:var(--md-on-surface); }
+  .report-md .md-h1 { font-size:20px; }
+  .report-md .md-h2 { font-size:15px; border-bottom:1px solid var(--md-outline-variant); padding-bottom:6px; }
+  .report-md .md-h3, .report-md .md-h4 { font-size:13px; color:var(--md-primary); text-transform:uppercase; letter-spacing:.04em; }
+  .report-md .md-p { margin:8px 0; }
+  .report-md .md-list { margin:6px 0 10px; padding-left:20px; }
+  .report-md .md-list li { margin:4px 0; }
+  .report-md .md-list li.md-sub { margin-left:18px; color:var(--md-on-surface-variant); list-style-type:circle; }
+  .report-md code { font-family:var(--md-mono); font-size:12px; background:var(--md-surface-high); padding:1px 5px; border-radius:4px; }
+  .report-md .md-code { background:var(--md-surface-container); border:1px solid var(--md-outline-variant); border-radius:8px; padding:10px; overflow:auto; font-family:var(--md-mono); font-size:12px; white-space:pre-wrap; }
+  .report-md .md-table { border-collapse:collapse; width:100%; margin:10px 0; font-size:12.5px; }
+  .report-md .md-table th, .report-md .md-table td { border:1px solid var(--md-outline-variant); padding:6px 10px; text-align:left; vertical-align:top; }
+  .report-md .md-table th { background:var(--md-surface-container); font-weight:600; }
+  .report-md a { word-break:break-word; }
+  .report-md .md-hr { border:0; border-top:1px solid var(--md-outline-variant); margin:14px 0; }
   /* ---- Scrollbars ---- */
   ::-webkit-scrollbar { width:9px; height:9px; }
   ::-webkit-scrollbar-thumb { background:var(--md-outline-variant); border-radius:6px; }
@@ -1237,6 +1486,7 @@ ${tokenMeta}
         <option value="0">off</option>
       </select></span>
       <button id="themeToggle" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme" type="button">🌓</button>` : ""}
+      <span id="busyIndicator" class="busy-indicator" style="display:none" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span><span id="busyLabel">Working…</span></span>
       <span id="live" class="live mono"></span>
     </div>
   </div>
@@ -1270,6 +1520,7 @@ ${tabs}
   ${timelineSection}
   ${reportSection}
 </div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script>
 (function () {
 ${script}

@@ -621,6 +621,15 @@ describe("redesigned crew control room UI", () => {
     expect(html).toContain('document.createElement("iframe")');
     expect(html).toContain("sonar-embed");
     expect(html).not.toContain("innerHTML");
+    // Usability upgrades: markdown report, PR filters, global busy/toast feedback.
+    expect(html).toContain('id="prFilters"');
+    expect(html).toContain('data-pr-filter="ready"');
+    expect(html).toContain('id="busyIndicator"');
+    expect(html).toContain('id="toast"');
+    expect(html).toContain("renderMarkdown");
+    expect(html).toContain('class="report-md"');
+    expect(html).toContain("state.expanded[task.id]");
+    expect(html).toContain('title = "Requeue: clear this handoff');
     // The script still parses.
     const script = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
     expect(() => new Function(script)).not.toThrow();
