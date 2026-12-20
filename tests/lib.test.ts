@@ -7,6 +7,7 @@ import { runProcess, tail } from "../src/lib/exec";
 import { RunLogger, redact } from "../src/lib/log";
 import { buildFixPrompt, buildTirionArgs } from "../src/agents/fixer";
 import { createTask } from "../src/lib/state";
+import { trimEdgeChars, trimTrailingSlashes } from "../src/lib/strings";
 
 const temporary: string[] = [];
 
@@ -41,6 +42,17 @@ describe("exec", () => {
 
   it("tails a log without trailing newline noise", () => {
     expect(tail("a\nb\nc\n", 2)).toBe("b\nc");
+  });
+});
+
+describe("linear-time string helpers", () => {
+  it("trims edge characters and trailing slashes without regex backtracking", () => {
+    expect(trimEdgeChars("---Foo-Bar---", "-")).toBe("Foo-Bar");
+    expect(trimEdgeChars("---", "-")).toBe("");
+    expect(trimEdgeChars("", "-")).toBe("");
+    expect(trimTrailingSlashes("https://sonar.example///")).toBe("https://sonar.example");
+    expect(trimTrailingSlashes("///")).toBe("");
+    expect(trimTrailingSlashes("https://sonar.example")).toBe("https://sonar.example");
   });
 });
 

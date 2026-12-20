@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanupDirs, configFor, tempDir } from "./helpers";
 
 const { runAgentMock } = vi.hoisted(() => ({ runAgentMock: vi.fn() }));
-vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
+vi.mock("@future-agi/omega-core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@future-agi/omega-core")>()),
+  runAgent: runAgentMock,
+}));
 
 import { generateAgentBriefing, renderMorningReport, writeMorningReport } from "../src/agents/reporter";
 import { loadConfig } from "../src/lib/env";
@@ -71,9 +74,9 @@ describe("Omega reporter", () => {
   it("writes an agent briefing into the morning report and logs the model", async () => {
     const root = await tempDir("nightcoke-reporter-agent-");
     const runs = join(root, "runs");
-    const logger = new RunLogger(runs, "run-r");
     const config = configFor(root, { runsDir: runs, models: ["m1"] });
     const state = createState(config.targetDir);
+    const logger = new RunLogger(runs, state.runId);
     const task = createTask({
       name: "ms",
       current: "2.1.2",
@@ -87,13 +90,20 @@ describe("Omega reporter", () => {
     task.error = "quality gate failed";
     state.tasks.push(task);
     runAgentMock.mockResolvedValueOnce({ content: "  One task failed the quality gate and needs a human.  " });
+    await logger.event("model.failed", { model: "m0", error: "rate limited" });
     const path = await writeMorningReport(state, config, logger);
     const report = await readFile(path, "utf8");
     expect(report).toContain("## Agent briefing");
     expect(report).toContain("One task failed the quality gate and needs a human.");
+    expect(report).toContain("## Incidents and recovery");
+    expect(report).toContain("Model m0 failed: rate limited");
+    expect(String(runAgentMock.mock.calls[0]?.[1])).toContain('"incidents"');
+    expect(String(runAgentMock.mock.calls[0]?.[1])).toContain("rate limited");
     const events = await readFile(join(runs, "events.jsonl"), "utf8");
     expect(events).toContain("reporter.agent");
     expect(events).toContain('"model":"m1"');
+    expect(events).toContain('"workflowId":"nightcoke-morning-incidents"');
+    expect(events).toContain('"traceId":"');
   });
 
   it("falls back to no briefing when models fail or return blank", async () => {

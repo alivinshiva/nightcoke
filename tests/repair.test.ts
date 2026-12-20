@@ -19,7 +19,10 @@ import {
 import type { CrewConfig, SonarConfig, TirionConfig } from "../src/types";
 
 const { runAgentMock } = vi.hoisted(() => ({ runAgentMock: vi.fn() }));
-vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
+vi.mock("@future-agi/omega-core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@future-agi/omega-core")>()),
+  runAgent: runAgentMock,
+}));
 
 import { runProcess } from "../src/lib/exec";
 import { loadState, saveState, createState, createRepairTask } from "../src/lib/state";

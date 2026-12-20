@@ -3,7 +3,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { controlPath, readControl, writeControl } from "../src/lib/control";
-import { detectProjectStack, formatSetupGuide, summarizeStack } from "../src/lib/detect";
+import { detectProjectStack, formatSetupGuide, suggestedProjectId, summarizeStack } from "../src/lib/detect";
 import { loadConfigForProject } from "../src/lib/env";
 import { applyConfigEnv, listProjects } from "../src/lib/projects";
 import {
@@ -95,6 +95,31 @@ describe("project stack detection", () => {
     expect(guide).toContain("Requirements overview");
     expect(guide).toContain("Key storage and privacy");
     expect(guide).toContain("How detection works");
+  });
+
+  it("suggests safe project ids by trimming edge hyphens and scoped prefixes", () => {
+    expect(suggestedProjectId("/tmp/---My App---")).toBe("my-app");
+    expect(suggestedProjectId("/tmp/ignored", "@acme/Demo App")).toBe("acme-demo-app");
+    expect(suggestedProjectId("/tmp/---")).toBe("project");
+  });
+
+  it("normalizes trailing slashes in configured Sonar hosts", async () => {
+    const target = await makeNodeTarget();
+    const home = await tempDir("nightcoke-home-host-");
+    const toolRoot = await tempDir("nightcoke-tool-host-");
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const added = await withEnv({ NIGHTCOKE_HOME: home }, () =>
+      addProject(
+        target,
+        {
+          id: "host-app",
+          sonarHost: "https://sonar.example///",
+          runsDir: join(toolRoot, ".nightcoke", "projects", "host-app", "runs"),
+        },
+        { interactive: false, loadDotEnv: false },
+      ),
+    );
+    expect(added.profile.sonar.hostUrl).toBe("https://sonar.example");
   });
 
   it("warns for non-git and non-Node projects instead of pretending full support", async () => {

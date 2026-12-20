@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { DEFAULT_PROTECTED_PATHS, loadDotEnv } from "./env.js";
+import { trimTrailingSlashes } from "./strings.js";
 import {
   collectRequirements,
   detectProjectStack,
@@ -153,7 +154,9 @@ async function promptHidden(label: string): Promise<string> {
 function defaultSonar(stack: ProjectStack, flags: ProjectCommandFlags) {
   const env = process.env;
   return {
-    hostUrl: (flags.sonarHost || stack.sonarHostUrl || env.SONAR_HOST_URL || "https://sonarcloud.io").replace(/\/+$/, ""),
+    hostUrl: trimTrailingSlashes(
+      flags.sonarHost || stack.sonarHostUrl || env.SONAR_HOST_URL || "https://sonarcloud.io",
+    ),
     projectKey: flags.sonarProject || stack.sonarProjectKey || "",
     candidateProjectKey: flags.sonarCandidateKey || env.NIGHTCOKE_SONAR_CANDIDATE_PROJECT_KEY || "",
     organization: flags.sonarOrg || stack.sonarOrganization || env.SONAR_ORGANIZATION || "",
@@ -313,9 +316,9 @@ export async function addProject(
       );
       profile.sonar = {
         ...profile.sonar,
-        hostUrl: (
-          await ask(rl, "SonarQube host URL", profile.sonar.hostUrl)
-        ).replace(/\/+$/, ""),
+        hostUrl: trimTrailingSlashes(
+          await ask(rl, "SonarQube host URL", profile.sonar.hostUrl),
+        ),
         organization: await ask(rl, "SonarQube organization", profile.sonar.organization),
         projectKey: await ask(rl, "SonarQube project key", profile.sonar.projectKey),
         candidateProjectKey: await ask(

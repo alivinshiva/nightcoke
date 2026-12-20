@@ -3,6 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { parseRemoteRepo } from "./github.js";
 import { runProcess } from "./exec.js";
+import { trimEdgeChars } from "./strings.js";
 import type { ProjectStack } from "../types.js";
 
 const IGNORED_DIRS = new Set([
@@ -406,11 +407,13 @@ export function summarizeStack(stack: ProjectStack): string {
 
 export function suggestedProjectId(input: string, packageName?: string | null): string {
   const raw = packageName?.trim() || basename(resolve(input));
-  const slug = raw
-    .toLowerCase()
-    .replace(/^@/, "")
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  const slug = trimEdgeChars(
+    raw
+      .toLowerCase()
+      .replace(/^@/, "")
+      .replace(/[^a-z0-9._-]+/g, "-"),
+    "-",
+  );
   return slug || "project";
 }
 

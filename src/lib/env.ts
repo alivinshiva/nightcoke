@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { getProject, getProjectSecrets, MODEL_KEY_NAMES } from "./projects.js";
+import { trimTrailingSlashes } from "./strings.js";
 import type { CrewConfig } from "../types.js";
 
 export const DEFAULT_PROTECTED_PATHS = [
@@ -48,12 +49,6 @@ function readList(name: string, fallback: string[]): string[] {
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
-}
-
-function trimTrailingSlashes(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charAt(end - 1) === "/") end -= 1;
-  return value.slice(0, end);
 }
 
 export function loadDotEnv(root = process.cwd()): void {

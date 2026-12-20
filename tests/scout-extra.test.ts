@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanupDirs, configFor, makeDir, tempDir, withEnv, writeExecutable } from "./helpers";
 
 const { runAgentMock } = vi.hoisted(() => ({ runAgentMock: vi.fn() }));
-vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
+vi.mock("@future-agi/omega-core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@future-agi/omega-core")>()),
+  runAgent: runAgentMock,
+}));
 
 import { detectOutdated, rankWithAgent, scout } from "../src/agents/scout";
 import { RunLogger } from "../src/lib/log";

@@ -18,7 +18,10 @@ import {
 import type { CrewConfig, SonarConfig, TirionConfig } from "../src/types";
 
 const { runAgentMock } = vi.hoisted(() => ({ runAgentMock: vi.fn() }));
-vi.mock("@future-agi/omega-core", () => ({ runAgent: runAgentMock }));
+vi.mock("@future-agi/omega-core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@future-agi/omega-core")>()),
+  runAgent: runAgentMock,
+}));
 
 import { runForHours, runOnce } from "../src/orchestrator/crew";
 import { createState, createTask, loadState, saveState } from "../src/lib/state";

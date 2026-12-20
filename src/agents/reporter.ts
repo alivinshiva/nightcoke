@@ -1,6 +1,12 @@
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import { runAgentWithFallback } from "../lib/models.js";
 import { writeTextAtomic } from "../lib/fsx.js";
+import { extractIncidentsWithOmega } from "./report-workflow.js";
+import type { RunIncident } from "./incidents.js";
 import type { CrewConfig, CrewState, DependencyTask } from "../types.js";
+
+export { collectIncidents, readRunEvents, type IncidentKind, type RunIncident } from "./incidents.js";
 
 function table(rows: string[][]): string {
   const header = "| Package | From | To | Status | Attempts |";
@@ -8,18 +14,35 @@ function table(rows: string[][]): string {
   return [header, divider, ...rows.map((row) => `| ${row.join(" | ")} |`)].join("\n");
 }
 
+export function displayTarget(targetDir: string, config: CrewConfig): string {
+  const target = resolve(targetDir);
+  const root = resolve(config.root);
+  const home = resolve(homedir());
+  if (target === root) return ".";
+  if (target.startsWith(`${root}${sep}`)) return target.slice(root.length + 1);
+  if (target === home) return "~";
+  if (target.startsWith(`${home}${sep}`)) return `~/${target.slice(home.length + 1)}`;
+  return target;
+}
+
 export async function generateAgentBriefing(
   state: CrewState,
   config: CrewConfig,
   logger?: { event: (type: string, data?: Record<string, unknown>) => Promise<void> },
+  incidents: RunIncident[] = [],
 ): Promise<string> {
   if (config.models.length === 0) return "";
   const digest = {
     runId: state.runId,
-    targetDir: state.targetDir,
+    targetDir: displayTarget(state.targetDir, config),
     cycle: state.cycle,
     stats: state.stats,
     completed: state.completed,
+    incidents: incidents.slice(0, 25).map((incident) => ({
+      ts: incident.ts,
+      kind: incident.kind,
+      message: incident.message,
+    })),
     tasks: state.tasks.map((task) => ({
       kind: task.kind ?? "dependency",
       name: task.name,
@@ -46,7 +69,7 @@ export async function generateAgentBriefing(
       {
         name: "Reporter",
         instructions:
-          "You are Reporter in NightCoke, an overnight dependency repair crew. Write a short plain-text morning briefing for a human maintainer using ONLY the facts in the state JSON: what was verified, what failed or needs attention, and what a human should do next. Be honest and concise (max 120 words). No invented results, no markdown tables, no secrets.",
+          "You are Reporter in NightCoke, an overnight dependency repair crew. Write a short plain-text morning briefing for a human maintainer using ONLY the facts in the state JSON: what was verified, what failed or needs attention, and what a human should do next. Report incidents honestly (restarts, rewinds, model fallbacks, failed checks) when present. Be honest and concise (max 120 words). No invented results, no markdown tables, no secrets.",
       },
       `Write the morning briefing for this state:\n${JSON.stringify(digest)}`,
       config.models,
@@ -123,11 +146,29 @@ function handoffLine(task: DependencyTask): string {
     .join("\n");
 }
 
+const MAX_REPORTED_INCIDENTS = 25;
+
+function incidentsSection(incidents: RunIncident[]): string {
+  const shown = incidents.slice(0, MAX_REPORTED_INCIDENTS);
+  const lines =
+    shown.length > 0
+      ? shown.map(
+          (incident) =>
+            `-${incident.ts ? ` \`${incident.ts}\`` : ""} **${incident.kind}** — ${incident.message}`,
+        )
+      : ["- No restarts, rewinds, model fallbacks, or failed checks were recorded."];
+  if (incidents.length > shown.length) {
+    lines.push(`- …and ${incidents.length - shown.length} more incident(s) in \`events.jsonl\`.`);
+  }
+  return `## Incidents and recovery\n\n${lines.join("\n")}\n\n`;
+}
+
 export function renderMorningReport(
   state: CrewState,
   config: CrewConfig,
   generatedAt = new Date().toISOString(),
   briefing = "",
+  incidents: RunIncident[] = [],
 ): string {
   const rows = state.tasks.map((task) => [
     task.name,
@@ -191,7 +232,7 @@ export function renderMorningReport(
 
 Generated: ${generatedAt}
 Run: \`${state.runId}\` · started ${state.startedAt} · cycles ${state.cycle}
-Target: \`${state.targetDir}\`
+Target: \`${displayTarget(state.targetDir, config)}\`
 
 ## What happened
 
@@ -203,7 +244,7 @@ Target: \`${state.targetDir}\`
 
 ${tasksSection}
 
-${repairsSection}${sonarSection}${prTasksSection}${pullRequestsSection}${briefing ? `## Agent briefing\n\n${briefing}\n\n` : ""}## Needs a human
+${incidentsSection(incidents)}${repairsSection}${sonarSection}${prTasksSection}${pullRequestsSection}${briefing ? `## Agent briefing\n\n${briefing}\n\n` : ""}## Needs a human
 
 ${attention.length > 0 ? attention.map(handoffLine).join("\n") : failed.length > 0 ? failed.map((task) => `- \`${task.name}\` (${task.current} → ${task.latest}): ${task.error ?? task.verification?.summary ?? "see events.jsonl"}`).join("\n") : "Nothing — the crew either finished or is still queued."}
 
@@ -214,6 +255,7 @@ Every code change was handed to **Tirion**, then verified by tests and the Sonar
 ## Honest notes
 
 - Logs are append-only: \`runs/events.jsonl\` and \`runs/session.log\`.
+- Incidents above are derived from \`events.jsonl\`; restarts, rewinds, model fallbacks, and failed checks are never omitted.
 - Durable checkpoint: \`runs/state.json\`. Interrupted attempts resume from their last durable step; committed candidates are verified without creating a second commit.
 - Watchers: dependencies=${config.watchDependencies}, repair checks=${config.watchRepair}, SonarQube issues=${config.watchSonarIssues}, GitHub=${config.github.enabled}.
 - Model fallback order: ${config.models.join(" → ")}.
@@ -225,10 +267,21 @@ export async function writeMorningReport(
   config: CrewConfig,
   logger?: { event: (type: string, data?: Record<string, unknown>) => Promise<void> },
 ): Promise<string> {
-  const briefing = await generateAgentBriefing(state, config, logger);
-  const report = renderMorningReport(state, config, new Date().toISOString(), briefing);
+  const extracted = await extractIncidentsWithOmega(join(config.runsDir, "events.jsonl"), state.runId);
+  const { incidents } = extracted;
+  const briefing = await generateAgentBriefing(state, config, logger, incidents);
+  const report = renderMorningReport(state, config, new Date().toISOString(), briefing, incidents);
   const path = `${config.runsDir}/morning-report.md`;
   await writeTextAtomic(path, report);
-  await logger?.event("reporter.written", { path, verified: state.stats.verified, failed: state.stats.failed });
+  await logger?.event("reporter.written", {
+    path,
+    verified: state.stats.verified,
+    failed: state.stats.failed,
+    incidents: incidents.length,
+    workflowId: extracted.workflowId,
+    workflowRunId: extracted.workflowRunId,
+    traceId: extracted.traceId,
+    supersteps: extracted.supersteps,
+  });
   return path;
 }

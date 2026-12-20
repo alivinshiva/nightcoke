@@ -1,5 +1,10 @@
 # NightCoke
 
+[![CI](https://github.com/alivinshiva/nightcoke/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alivinshiva/nightcoke/actions/workflows/ci.yml)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=alivinshiva_nightcoke&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=alivinshiva_nightcoke)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=alivinshiva_nightcoke&metric=coverage)](https://sonarcloud.io/summary/new_code?id=alivinshiva_nightcoke)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **An unattended repo-maintenance crew that fixes failing checks, SonarQube issues, and dependency drift — and refuses to merge anything until tests and SonarQube agree.**
 
 Built for the [WeMakeDevs Night Shift](https://www.wemakedevs.org/hackathons/nightshift) hackathon (Dec 17–23, 2026) with **Tirion**, **Omega**, and **SonarQube Cloud**.
@@ -30,7 +35,7 @@ NightCoke is not a chatbot with a cron job. It is a small, durable crew that wat
 | **Scout** | Omega (`runAgent`) | Reads `npm outdated`, ranks updates by risk, and writes a durable one-package-at-a-time queue. |
 | **Fixer** | Tirion (`tirion --prompt`) | Works in an isolated git worktree, updates the manifest/lockfile, adapts code, and runs the target test suite. On a retry it receives the previous SonarQube/test failure from the task checkpoint. |
 | **Verifier** | Tests + SonarQube API | Re-runs tests, runs the Sonar scanner on the branch, polls the quality gate, and only then allows a commit. |
-| **Reporter** | Omega (`runAgent`) + deterministic renderer | Writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, watched PRs, honest timeline, plus an Omega-written briefing (deterministic sections stay even if models are down). |
+| **Reporter** | Omega (`runAgent`) + Omega workflow (`AgentWorkflowRunner`) + deterministic renderer | Runs the morning incident timeline as an Omega tool-step workflow, writes `runs/morning-report.md`: verified, failed, needs a human, gate policy, watched PRs, honest incidents and recovery, plus an Omega-written briefing (deterministic sections stay even if models are down). |
 | **Watchers** | Deterministic loop | Each cycle re-reads production SonarQube open issues, the configured repair check, dependency drift, and (when enabled) viewer-authored GitHub PRs, turning new work into durable tasks. |
 
 A verified change becomes a local branch named `nightcoke/<task-id>`. With GitHub integration enabled it is also pushed and opened as a pull request. **Auto-merge is off by default**; the loopback dashboard can opt into green-only auto-merge, and every merge still requires green CI, no conflicts, and a passing SonarQube analysis bound to the exact PR head.
@@ -38,11 +43,19 @@ A verified change becomes a local branch named `nightcoke/<task-id>`. With GitHu
 ## Why it qualifies
 
 - **Tirion does every code change.** The Fixer is a headless Tirion worker, not a shell script.
-- **Omega runs the team.** Scout ranks the queue and Reporter writes the morning briefing through Omega's `runAgent` with model fallback; roles hand off through typed state.
+- **Omega runs the team.** Scout ranks the queue and Reporter writes the morning briefing through Omega's `runAgent` with model fallback; roles hand off through typed state. The Morning Report's incident/recovery timeline runs as a real Omega workflow (`defineWorkflow`, `toolStep`, `ToolRegistry`, `AgentWorkflowRunner`), and each run logs its workflow ID, run ID, trace ID, and superstep count.
 - **SonarQube is a gate, not a badge.** A change is only committed after the quality gate passes. The default gate is never weakened.
 - **The repo is the work queue.** Open SonarQube issues, failing repair checks, dependency drift, and watched PR/CI failures all become resumable tasks — one long-running `pnpm night-shift` keeps watching and acting.
 - **Durable by design.** State is written atomically after every step, with append-only JSONL evidence.
 - **Pull-the-plug safe.** Kill the process mid-task; the next start resets in-flight work to `pending`, skips verified work, and retries safely.
+
+## Evidence from real runs
+
+- **6-hour night shift** — [RUN_SUMMARY.md](runs/RUN_SUMMARY.md): 2026-12-17T18:08Z → 2026-12-18T00:14Z (6h 6m), 69 cycles, 6/6 dependency updates verified on the first attempt, 0 failed, SonarQube gate OK, SonarCloud coverage 93.2% at that time. Raw trail: [runs/events.jsonl](runs/events.jsonl), [runs/session.log](runs/session.log), [runs/state.json](runs/state.json), [runs/morning-report.md](runs/morning-report.md).
+- **Pull-the-plug test** — [RESUME_TEST.md](runs/RESUME_TEST.md): all NightCoke/Tirion processes were killed with `SIGKILL` while `semver` was in flight; restart preserved the verified `dotenv` task, reset only the interrupted attempt, and completed all six updates.
+- **Live SonarQube watcher** — a self-dogfood `pnpm once` fetched the three open `typescript:S8786` issues on `main` from SonarCloud and queued all three as `sonar-*` tasks. The three regex warnings are fixed on `main` with linear-time string trims in `src/lib/strings.ts` and regression tests.
+- **Simulation harness** — `pnpm simulate` exercises an external target plus a bare origin, fake GitHub/SonarQube/npm servers, scripted Tirion failures, developer pushes, PR edge cases, handoffs, requeues, auto-merge and publishing. See [Dynamic simulation harness](#dynamic-simulation-harness).
+- **CI + SonarQube** — every push to `main` runs typecheck, tests with coverage, and a SonarCloud scan in [.github/workflows/ci.yml](.github/workflows/ci.yml); the badges above link to the live results.
 
 ## Quick start
 
@@ -211,6 +224,10 @@ SONAR_ORGANIZATION=your-sonar-org
 
 `sonar-project.properties` excludes the demo fixture, runtime logs, worktrees, and coverage output from analysis.
 
+### Why an open SonarQube warning was not fixed automatically
+
+The committed 6-hour evidence run ended on 2026-12-18 and targeted `fixtures/demo-app`; the three `typescript:S8786` warnings on `main` were created on 2026-12-20, so that historical run could not have seen them. A running shift with `NIGHTCOKE_WATCH_SONAR_ISSUES=true` polls the configured production project's open issues each cycle and turns each new issue into a durable `sonar-*` task; the work still has to pass tests and the candidate-bound SonarQube gate before a review branch/PR exists. The live watcher was verified on 2026-12-20: it fetched and queued all three issues. If an issue remains visible after a fix is pushed, confirm the GitHub Actions Sonar scan completed and that the watcher's `SONAR_PROJECT_KEY` / `SONAR_ORGANIZATION` points at the project showing the issue.
+
 ### Candidate verification (repair / branch analysis)
 
 Every verified candidate is bound to one fresh SonarQube analysis: NightCoke removes any old `.scannerwork/report-task.txt`, runs the scanner against the frozen candidate worktree, reads the fresh report, resolves its compute-engine task to an `analysisId` (polling while the task is pending), and queries the quality gate **only** by that `analysisId`. A project- or branch-level `OK` from another scan can never approve a candidate; a failed, canceled, timed-out, or mismatched analysis blocks the task.
@@ -247,8 +264,8 @@ Expected evidence:
 
 ```
 src/
-  agents/          Scout, Fixer, Verifier, Reporter
-  lib/             state, run-dirs, env, exec, git, sonar, verification, logging
+  agents/          Scout, Fixer, Verifier, Reporter, incidents + Omega report workflow
+  lib/             state, run-dirs, env, exec, git, sonar, verification, logging, string helpers
   orchestrator/    durable crew loop, repair flow, GitHub PR watcher/publishing
   dashboard/       loopback crew control room server + page (read-only without config)
   cli.ts           CLI commands (doctor, status, once, run, repair, requeue, dashboard, report, reset)
@@ -341,11 +358,31 @@ Set `NIGHTCOKE_SONAR_BRANCH_ANALYSIS=false` when only the main-branch gate is av
 - Logs redact keys, tokens, secrets, and authorization headers. Runtime control state lives in gitignored `.nightcoke/control.json`.
 - No employer code, customer data, or private repositories are used.
 
+## Hackathon submission checklist
+
+Repository-side checks:
+
+- [x] Public source, MIT license, README, setup guide, and `.env.example`.
+- [x] **Tirion** makes the code edits in isolated git worktrees (dependency, repair, Sonar issue, and PR/CI tasks).
+- [x] **Omega** runs the Scout/Repair/Reporter agents via `runAgent` with fallback, and the morning-report incident timeline as a real `AgentWorkflowRunner` workflow with registered tool steps.
+- [x] **SonarQube Cloud** is used for scanning, an analysis-bound fail-closed quality gate, production issue watching, and candidate analysis binding.
+- [x] Durable checkpoints, resume after a hard kill, structured handoffs, explicit requeue, and honest incident reporting from `events.jsonl`.
+- [x] Safe-by-default publishing: auto-merge off, green-only opt-in, loopback-only dashboard with CSRF/origin/token/body validation.
+- [x] Multi-project onboarding with local `0600` secret storage, plus a realistic multi-developer simulation harness.
+- [x] Committed 6-hour evidence and pull-the-plug evidence preserved under `runs/`.
+- [x] CI workflow runs typecheck, tests with coverage, and SonarCloud scan on every push/PR.
+
+External actions (maintainer, not stored in this repo):
+
+- [ ] Submit the repository URL and submission metadata on the hackathon submission page.
+- [ ] Fill out the hackathon feedback form.
+- [ ] Demo video is intentionally excluded from this repository deliverable; if the submission page requires one, upload it separately.
+
 ## Built with
 
 - **Tirion** — primary coding tool and headless Fixer worker.
-- **Omega** (`@future-agi/omega-core`) — agent runtime for Scout and Reporter, with model fallback.
-- **SonarQube Cloud** — quality gate and scanner.
+- **Omega** (`@future-agi/omega-core`) — `runAgent` runtime with model fallback for Scout, Repair triage, and Reporter; `defineWorkflow` + `toolStep` + `ToolRegistry` + `AgentWorkflowRunner` for the morning-report incident workflow.
+- **SonarQube Cloud** — scanner, API, analysis-bound quality gate, and issue watcher.
 - Model providers: Z.ai GLM Flash (primary), Groq, OpenRouter (fallbacks).
 
 ## License
