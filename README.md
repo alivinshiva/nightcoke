@@ -103,6 +103,14 @@ project's runs, controls, and crew launcher. Each project gets its own runs dire
 control state, and requeue channel; detached crews include `--project <id>` and keep their project's
 keys in their own process environment. The dashboard never embeds secrets in the page or API payload.
 
+Click **＋ Add project** to onboard a repo directly from the dashboard: enter its local path, click
+**Detect stack & show setup guide**, review the detected commands/Sonar/GitHub defaults and requirements,
+optionally enter local keys in the hidden password fields, then click **Add project**. Leaving a key
+blank uses the existing env/`.env` fallback; the dialog never imports env/`.env` values into the local
+secret store by itself. The new project is selected automatically after saving. Onboarding uses the
+same loopback Host/Origin/token/JSON checks as other dashboard actions, and keys are written only to
+the local `0600` secrets file and never returned by the API or logged.
+
 ```bash
 pnpm dashboard                    # default project plus any added projects in the selector
 pnpm dashboard --project my-app   # open focused on a registered project

@@ -1,9 +1,19 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { readControl, requestRequeue, writeControl } from "../lib/control.js";
+import {
+  collectRequirements,
+  detectProjectStack,
+  formatSetupGuide,
+  suggestedProjectId,
+  summarizeStack,
+} from "../lib/detect.js";
 import { RunLogger } from "../lib/log.js";
+import { collectModelKeysFromEnv, nightcokeConfigHome, type ModelKeyName } from "../lib/projects.js";
+import { addProject, type ProjectCommandFlags } from "../lib/project-wizard.js";
 import { listRuns } from "../lib/run-dirs.js";
 import { loadState, recomputeStats, requeueTask, saveState } from "../lib/state.js";
 import type { CrewConfig, CrewState } from "../types.js";
@@ -87,6 +97,46 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     throw new Error("request body must be a JSON object");
   }
   return parsed as Record<string, unknown>;
+}
+
+const MODEL_KEY_FIELDS: ReadonlyArray<readonly [string, ModelKeyName]> = [
+  ["zaiApiKey", "ZAI_API_KEY"],
+  ["groqApiKey", "GROQ_API_KEY"],
+  ["openrouterApiKey", "OPENROUTER_API_KEY"],
+  ["dashscopeApiKey", "DASHSCOPE_API_KEY"],
+  ["tokenhubApiKey", "TOKENHUB_API_KEY"],
+];
+
+function optionalBodyString(
+  body: Record<string, unknown>,
+  key: string,
+  maxLength = 4096,
+): string | undefined {
+  const raw = body[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") throw new Error(`${key} must be a string`);
+  const value = raw.trim();
+  if (value.length > maxLength) throw new Error(`${key} is too long`);
+  return value || undefined;
+}
+
+function requiredBodyString(
+  body: Record<string, unknown>,
+  key: string,
+  maxLength = 4096,
+): string {
+  const value = optionalBodyString(body, key, maxLength);
+  if (!value) throw new Error(`${key} is required`);
+  return value;
+}
+
+function resolveUserPath(input: string): string {
+  const expanded = input === "~"
+    ? homedir()
+    : input.startsWith("~/")
+      ? join(homedir(), input.slice(2))
+      : input;
+  return resolve(process.cwd(), expanded);
 }
 
 function hostAllowed(value: string | undefined, allowed: string[]): boolean {
@@ -326,6 +376,125 @@ async function handleAction(
   }
   const config = context.config;
 
+  if (pathname === "/api/projects/detect") {
+    try {
+      const rawTarget = requiredBodyString(body, "target", 4096);
+      const targetDir = resolveUserPath(rawTarget);
+      const info = await stat(targetDir).catch(() => null);
+      if (!info?.isDirectory()) {
+        throw new Error(`Target directory does not exist: ${targetDir}`);
+      }
+      const stack = await detectProjectStack(targetDir);
+      const hasModelKey =
+        Object.keys(collectModelKeysFromEnv()).length > 0 ||
+        Object.values(baseConfig.projectEnv ?? {}).some(Boolean);
+      const checks = await collectRequirements({
+        targetDir,
+        stack,
+        hasModelKey,
+        hasSonarToken: Boolean(process.env.SONAR_TOKEN?.trim() || baseConfig.sonar.token),
+      });
+      const guide = formatSetupGuide(stack, {
+        targetDir,
+        secretsPath: join(nightcokeConfigHome(), "secrets.json"),
+        checks,
+      });
+      const suggestedId = suggestedProjectId(targetDir);
+      const suggestedName = basename(targetDir);
+      sendJson(res, 200, {
+        targetDir,
+        suggestedId,
+        suggestedName,
+        summary: summarizeStack(stack),
+        stack,
+        checks,
+        guide,
+        defaults: {
+          id: suggestedId,
+          name: suggestedName,
+          testCommand: stack.testCommand,
+          typecheckCommand: stack.typecheckCommand,
+          coverageCommand: stack.coverageCommand,
+          repairCheckCommand: stack.testCommand,
+          sonarHostUrl: stack.sonarHostUrl || process.env.SONAR_HOST_URL || "https://sonarcloud.io",
+          sonarProjectKey: stack.sonarProjectKey || "",
+          sonarOrganization: stack.sonarOrganization || process.env.SONAR_ORGANIZATION || "",
+          githubRepo: stack.githubRepo || "",
+          githubBaseBranch: stack.defaultBranch || "",
+        },
+      });
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  if (pathname === "/api/projects/add") {
+    try {
+      const rawTarget = requiredBodyString(body, "target", 4096);
+      const targetDir = resolveUserPath(rawTarget);
+      const modelKeys: Partial<Record<ModelKeyName, string>> = {};
+      for (const [field, name] of MODEL_KEY_FIELDS) {
+        const value = optionalBodyString(body, field, 8192);
+        if (value) modelKeys[name] = value;
+      }
+      const flags: ProjectCommandFlags = {
+        id: optionalBodyString(body, "id", 120),
+        name: optionalBodyString(body, "name", 200),
+        force: body.force === true,
+        testCommand: optionalBodyString(body, "testCommand"),
+        typecheckCommand: optionalBodyString(body, "typecheckCommand"),
+        coverageCommand: optionalBodyString(body, "coverageCommand"),
+        repairCheck: optionalBodyString(body, "repairCheck"),
+        runsDir: optionalBodyString(body, "runsDir"),
+        sonarProject: optionalBodyString(body, "sonarProject"),
+        sonarOrg: optionalBodyString(body, "sonarOrg"),
+        sonarHost: optionalBodyString(body, "sonarHost"),
+        sonarCandidateKey: optionalBodyString(body, "sonarCandidateKey"),
+        noBranchAnalysis: body.noBranchAnalysis === true ? true : undefined,
+        githubEnabled: typeof body.githubEnabled === "boolean" ? body.githubEnabled : undefined,
+        githubRepo: optionalBodyString(body, "githubRepo"),
+        githubBaseBranch: optionalBodyString(body, "githubBaseBranch"),
+      };
+      const added = await addProject(targetDir, flags, {
+        interactive: false,
+        loadDotEnv: false,
+        quiet: true,
+        importEnv: false,
+        runsRoot: baseConfig.root,
+        inputSecrets: {
+          modelKeys,
+          sonarToken: optionalBodyString(body, "sonarToken", 8192),
+          githubToken: optionalBodyString(body, "githubToken", 8192),
+        },
+      });
+      const profile = added.profile;
+      const project: DashboardProjectSummary = {
+        id: profile.id,
+        name: profile.name,
+        targetDir: profile.targetDir,
+        stack: summarizeStack(profile.stack),
+        sonarProjectKey: profile.sonar.projectKey || undefined,
+      };
+      const logger = actionLogger(options);
+      await logger.event("project.added", {
+        id: profile.id,
+        name: profile.name,
+        targetDir: profile.targetDir,
+        stack: project.stack ?? null,
+        force: flags.force === true,
+      });
+      await logger.step(`Dashboard added project ${profile.name} (${profile.id}).`, {
+        id: profile.id,
+      });
+      sendJson(res, 200, { ok: true, project });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      sendJson(res, message.includes("already exists") ? 409 : 400, { error: message });
+    }
+    return;
+  }
+
   if (pathname === "/api/crew/start") {
     const mode = body.mode === "once" || body.mode === "repair" || body.mode === "shift" ? body.mode : null;
     if (!mode) {
@@ -503,6 +672,8 @@ export async function startDashboard(options: DashboardOptions): Promise<Dashboa
     "/api/merge",
     "/api/crew/start",
     "/api/crew/stop",
+    "/api/projects/detect",
+    "/api/projects/add",
   ]);
   const server = createServer((req, res) => {
     void (async () => {

@@ -812,6 +812,182 @@ const INTERACTIVE_SCRIPT = `
       refresh();
     });
   }
+  var projectModalEl = document.getElementById("projectModal");
+  if (projectModalEl) {
+    var projectKeyInputIds = ["keyZai", "keyGroq", "keyOpenrouter", "keyDashscope", "keyTokenhub", "keySonar", "keyGithub"];
+    function projectField(id) {
+      var node = document.getElementById(id);
+      return node ? node.value.trim() : "";
+    }
+    function setProjectAddStatus(message, isError) {
+      var node = document.getElementById("projectAddStatus");
+      if (!node) return;
+      node.textContent = message || "";
+      node.className = "detail" + (isError ? " error" : "");
+    }
+    function setProjectDetectStatus(message, isError) {
+      var node = document.getElementById("projectDetectStatus");
+      if (!node) return;
+      node.textContent = message || "";
+      node.className = "hint" + (isError ? " error" : "");
+    }
+    function clearProjectKeyInputs() {
+      projectKeyInputIds.forEach(function (id) {
+        var node = document.getElementById(id);
+        if (node) node.value = "";
+      });
+    }
+    function fillProjectField(id, value) {
+      if (!value) return;
+      var node = document.getElementById(id);
+      if (!node) return;
+      state.projectDetectDefaults = state.projectDetectDefaults || {};
+      var previous = state.projectDetectDefaults[id];
+      if (!node.value || node.value === previous) node.value = value;
+      state.projectDetectDefaults[id] = value;
+    }
+    function closeProjectModal() {
+      projectModalEl.hidden = true;
+      clearProjectKeyInputs();
+      var guideNode = document.getElementById("projectGuide");
+      if (guideNode) guideNode.hidden = true;
+      var forceNode = document.getElementById("projectForce");
+      if (forceNode) forceNode.checked = false;
+      setProjectAddStatus("", false);
+      setProjectDetectStatus("", false);
+    }
+    var addProjectBtn = document.getElementById("addProjectBtn");
+    if (addProjectBtn) {
+      addProjectBtn.addEventListener("click", function () {
+        projectModalEl.hidden = false;
+        setProjectAddStatus("", false);
+        var pathNode = document.getElementById("projectPath");
+        if (pathNode) pathNode.focus();
+      });
+    }
+    ["projectModalClose", "projectAddCancel"].forEach(function (id) {
+      var node = document.getElementById(id);
+      if (node) node.addEventListener("click", closeProjectModal);
+    });
+    projectModalEl.addEventListener("click", function (event) {
+      if (event.target === projectModalEl) closeProjectModal();
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !projectModalEl.hidden) closeProjectModal();
+    });
+    var detectBtn = document.getElementById("projectDetectBtn");
+    if (detectBtn) {
+      detectBtn.addEventListener("click", async function () {
+        var path = projectField("projectPath");
+        if (!path) {
+          setProjectDetectStatus("Enter a local repository path first.", true);
+          return;
+        }
+        detectBtn.disabled = true;
+        setProjectDetectStatus("Scanning stack and requirements…", false);
+        setProjectAddStatus("", false);
+        try {
+          var response = await fetch("/api/projects/detect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-NightCoke-Token": actionToken },
+            body: JSON.stringify({ target: path })
+          });
+          var data = await response.json().catch(function () { return {}; });
+          if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+          var defaults = data.defaults || {};
+          state.projectDetectDefaults = state.projectDetectDefaults || {};
+          fillProjectField("projectId", defaults.id || data.suggestedId);
+          fillProjectField("projectName", defaults.name || data.suggestedName);
+          fillProjectField("projectTestCommand", defaults.testCommand);
+          fillProjectField("projectTypecheckCommand", defaults.typecheckCommand);
+          fillProjectField("projectCoverageCommand", defaults.coverageCommand);
+          fillProjectField("projectRepairCheck", defaults.repairCheckCommand);
+          fillProjectField("projectSonarProject", defaults.sonarProjectKey);
+          fillProjectField("projectSonarOrg", defaults.sonarOrganization);
+          fillProjectField("projectSonarHost", defaults.sonarHostUrl);
+          fillProjectField("projectGithubRepo", defaults.githubRepo);
+          fillProjectField("projectGithubBase", defaults.githubBaseBranch);
+          var guide = document.getElementById("projectGuide");
+          if (guide) {
+            guide.textContent = data.guide || "";
+            guide.hidden = !data.guide;
+          }
+          setProjectDetectStatus("Detected " + (data.summary || "stack") + " — review the guide, fill any gaps, then add the project.", false);
+        } catch (error) {
+          setProjectDetectStatus(String(error.message || error), true);
+        } finally {
+          detectBtn.disabled = false;
+        }
+      });
+    }
+    var projectSubmitBtn = document.getElementById("projectAddSubmit");
+    if (projectSubmitBtn) {
+      projectSubmitBtn.addEventListener("click", async function () {
+        var target = projectField("projectPath");
+        if (!target) {
+          setProjectAddStatus("Repository path is required.", true);
+          return;
+        }
+        var payload = { target: target };
+        var fields = {
+          id: "projectId",
+          name: "projectName",
+          testCommand: "projectTestCommand",
+          typecheckCommand: "projectTypecheckCommand",
+          coverageCommand: "projectCoverageCommand",
+          repairCheck: "projectRepairCheck",
+          sonarProject: "projectSonarProject",
+          sonarOrg: "projectSonarOrg",
+          sonarHost: "projectSonarHost",
+          sonarCandidateKey: "projectSonarCandidate",
+          githubRepo: "projectGithubRepo",
+          githubBaseBranch: "projectGithubBase",
+          zaiApiKey: "keyZai",
+          groqApiKey: "keyGroq",
+          openrouterApiKey: "keyOpenrouter",
+          dashscopeApiKey: "keyDashscope",
+          tokenhubApiKey: "keyTokenhub",
+          sonarToken: "keySonar",
+          githubToken: "keyGithub"
+        };
+        Object.keys(fields).forEach(function (key) {
+          var value = projectField(fields[key]);
+          if (value) payload[key] = value;
+        });
+        var githubEnabledNode = document.getElementById("projectGithubEnabled");
+        payload.githubEnabled = Boolean(githubEnabledNode && githubEnabledNode.checked);
+        var branchAnalysisNode = document.getElementById("projectBranchAnalysis");
+        payload.noBranchAnalysis = Boolean(branchAnalysisNode && !branchAnalysisNode.checked);
+        var forceNode = document.getElementById("projectForce");
+        payload.force = Boolean(forceNode && forceNode.checked);
+        projectSubmitBtn.disabled = true;
+        setProjectAddStatus("Adding project and saving local keys…", false);
+        try {
+          var response = await fetch("/api/projects/add", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-NightCoke-Token": actionToken },
+            body: JSON.stringify(payload)
+          });
+          var data = await response.json().catch(function () { return {}; });
+          if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+          var project = data.project || {};
+          closeProjectModal();
+          state.project = project.id || null;
+          state.selected = null;
+          state.expanded = {};
+          try {
+            if (state.project) localStorage.setItem("nightcoke-project", state.project);
+          } catch (error) {}
+          setActionStatus("Added project " + (project.name || project.id || "") + ".", false);
+          await refresh();
+        } catch (error) {
+          setProjectAddStatus(String(error.message || error), true);
+        } finally {
+          projectSubmitBtn.disabled = false;
+        }
+      });
+    }
+  }
   function applyTheme() {
     var saved = localStorage.getItem("nightcoke-theme") || "dark";
     document.documentElement.setAttribute("data-theme", saved === "light" ? "light" : "dark");
@@ -1064,6 +1240,85 @@ export function dashboardHtml(options: DashboardHtmlOptions = {}): string {
 `
     : "";
 
+  const projectModal = interactive
+    ? `<div id="projectModal" class="modal-backdrop" hidden>
+  <section class="modal panel" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle">
+    <div class="panel-head">
+      <h3 id="projectModalTitle">Add a project</h3>
+      <span class="hint">Local git checkout · keys stay on this machine</span>
+      <button id="projectModalClose" class="icon-btn actions" type="button" aria-label="Close add project dialog">✕</button>
+    </div>
+    <div class="modal-scroll">
+      <div class="field"><label for="projectPath">Repository path</label>
+        <input id="projectPath" type="text" placeholder="/path/to/your/repo or ~/code/repo" autocomplete="off"></div>
+      <div class="row" style="margin-top:8px">
+        <button id="projectDetectBtn" class="btn" type="button">Detect stack &amp; show setup guide</button>
+        <span id="projectDetectStatus" class="hint" role="status" aria-live="polite"></span>
+      </div>
+      <pre id="projectGuide" class="pre modal-guide" hidden></pre>
+      <h4 class="form-section-title">Project basics</h4>
+      <div class="form-grid">
+        <div class="field"><label for="projectId">Project ID (optional)</label>
+          <input id="projectId" type="text" placeholder="auto from folder name" autocomplete="off"></div>
+        <div class="field"><label for="projectName">Display name</label>
+          <input id="projectName" type="text" placeholder="My app" autocomplete="off"></div>
+        <div class="field"><label for="projectTestCommand">Test command</label>
+          <input id="projectTestCommand" type="text" placeholder="pnpm test"></div>
+        <div class="field"><label for="projectTypecheckCommand">Typecheck command</label>
+          <input id="projectTypecheckCommand" type="text" placeholder="optional"></div>
+        <div class="field"><label for="projectCoverageCommand">Coverage command</label>
+          <input id="projectCoverageCommand" type="text" placeholder="optional"></div>
+        <div class="field"><label for="projectRepairCheck">Repair acceptance check</label>
+          <input id="projectRepairCheck" type="text" placeholder="defaults to test command"></div>
+      </div>
+      <h4 class="form-section-title">SonarQube</h4>
+      <div class="form-grid">
+        <div class="field"><label for="projectSonarProject">Project key</label>
+          <input id="projectSonarProject" type="text" placeholder="my_project" autocomplete="off"></div>
+        <div class="field"><label for="projectSonarOrg">Organization</label>
+          <input id="projectSonarOrg" type="text" placeholder="my-org" autocomplete="off"></div>
+        <div class="field"><label for="projectSonarHost">Host URL</label>
+          <input id="projectSonarHost" type="text" placeholder="https://sonarcloud.io" autocomplete="off"></div>
+        <div class="field"><label for="projectSonarCandidate">Candidate project key (optional)</label>
+          <input id="projectSonarCandidate" type="text" placeholder="SonarCloud Free candidate key" autocomplete="off"></div>
+      </div>
+      <label class="check" for="projectBranchAnalysis"><input id="projectBranchAnalysis" type="checkbox" checked> Enable Sonar branch analysis</label>
+      <h4 class="form-section-title">GitHub <span class="hint">(optional)</span></h4>
+      <div class="form-grid">
+        <div class="field"><label for="projectGithubRepo">Repo (owner/name)</label>
+          <input id="projectGithubRepo" type="text" placeholder="owner/repo" autocomplete="off"></div>
+        <div class="field"><label for="projectGithubBase">Base branch</label>
+          <input id="projectGithubBase" type="text" placeholder="main" autocomplete="off"></div>
+      </div>
+      <label class="check" for="projectGithubEnabled"><input id="projectGithubEnabled" type="checkbox"> Enable GitHub PR watching, publishing and merging</label>
+      <h4 class="form-section-title">Local keys <span class="hint">(optional — stored locally in a 0600 file, hidden and never shown again)</span></h4>
+      <div class="form-grid">
+        <div class="field"><label for="keyZai">ZAI_API_KEY</label>
+          <input id="keyZai" type="password" autocomplete="off" spellcheck="false" placeholder="leave blank to use env fallback"></div>
+        <div class="field"><label for="keyGroq">GROQ_API_KEY</label>
+          <input id="keyGroq" type="password" autocomplete="off" spellcheck="false" placeholder="leave blank to use env fallback"></div>
+        <div class="field"><label for="keyOpenrouter">OPENROUTER_API_KEY</label>
+          <input id="keyOpenrouter" type="password" autocomplete="off" spellcheck="false" placeholder="leave blank to use env fallback"></div>
+        <div class="field"><label for="keyDashscope">DASHSCOPE_API_KEY</label>
+          <input id="keyDashscope" type="password" autocomplete="off" spellcheck="false" placeholder="leave blank to use env fallback"></div>
+        <div class="field"><label for="keyTokenhub">TOKENHUB_API_KEY</label>
+          <input id="keyTokenhub" type="password" autocomplete="off" spellcheck="false" placeholder="leave blank to use env fallback"></div>
+        <div class="field"><label for="keySonar">SONAR_TOKEN</label>
+          <input id="keySonar" type="password" autocomplete="off" spellcheck="false" placeholder="required for gate-backed verification"></div>
+        <div class="field"><label for="keyGithub">GITHUB_TOKEN</label>
+          <input id="keyGithub" type="password" autocomplete="off" spellcheck="false" placeholder="needed for GitHub integration"></div>
+      </div>
+      <label class="check" for="projectForce"><input id="projectForce" type="checkbox"> Update existing profile with this ID</label>
+      <div id="projectAddStatus" class="detail" role="status" aria-live="polite"></div>
+    </div>
+    <div class="modal-actions">
+      <button id="projectAddCancel" class="btn" type="button">Cancel</button>
+      <button id="projectAddSubmit" class="btn primary" type="button">Add project</button>
+    </div>
+  </section>
+</div>`
+    : "";
+
   const crewSection = interactive
     ? `  <section id="view-crew" class="view panel">
     <div class="panel-head"><h3>Crew processes</h3><span id="crewCount" class="hint"></span></div>
@@ -1297,6 +1552,7 @@ ${tokenMeta}
   .panel-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
   .panel-head h3 { margin:0; font-size:14px; font-weight:700; color:var(--md-on-surface); letter-spacing:.01em; }
   .hint { color:var(--md-on-surface-variant); font-size:12px; }
+  .hint.error { color:var(--md-error); }
   .muted { color:var(--md-on-surface-variant); }
   .mono { font-family:var(--md-mono); font-size:12px; }
   .detail { color:var(--md-on-surface-variant); font-size:12.5px; margin-top:5px; word-break:break-word; }
@@ -1304,8 +1560,9 @@ ${tokenMeta}
   .empty { color:var(--md-on-surface-variant); padding:14px 0; font-size:13px; text-align:center; opacity:.9; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   .actions { margin-left:auto; }
+  [hidden] { display:none !important; }
   /* ---- Material controls ---- */
-  select, input[type="text"], input[type="number"] {
+  select, input[type="text"], input[type="number"], input[type="password"] {
     background:var(--md-surface-lowest); color:var(--md-on-surface);
     border:1px solid var(--md-outline); border-radius:var(--md-r-s);
     padding:8px 12px; font:inherit; font-size:13px;
@@ -1345,7 +1602,7 @@ ${tokenMeta}
   .launcher { display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end; }
   .field { display:flex; flex-direction:column; gap:4px; min-width:140px; }
   .field label { display:block; }
-  .field input[type="text"] { min-width:190px; }
+  .field input[type="text"], .field input[type="password"] { min-width:190px; }
   .field .custom-hours { width:100px; }
   .field-inline { justify-content:center; }
   .field-inline .check { display:inline-flex; align-items:center; gap:6px; margin-bottom:8px; font-size:12.5px; cursor:pointer; }
@@ -1434,6 +1691,34 @@ ${tokenMeta}
   .home-list-item:first-child { border-top:0; }
   .home-list-item strong { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .home-list-item .detail { margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* ---- Add project modal ---- */
+  .modal-backdrop {
+    position:fixed; inset:0; z-index:50; padding:20px;
+    display:flex; align-items:center; justify-content:center;
+    background:rgba(0,0,0,.58); backdrop-filter:blur(4px);
+  }
+  .modal {
+    width:min(780px, 100%); max-height:calc(100vh - 40px); margin:0;
+    display:flex; flex-direction:column; background:var(--md-surface-low);
+    box-shadow:var(--md-shadow-2);
+  }
+  .modal .panel-head { margin-bottom:8px; }
+  .modal .panel-head .actions { margin-left:auto; }
+  .modal-scroll { overflow:auto; padding:4px 4px 4px 0; }
+  .form-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:10px 12px; margin-bottom:10px; }
+  .form-grid .field input { min-width:0; width:100%; box-sizing:border-box; }
+  .form-section-title {
+    display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;
+    margin:16px 0 8px; font-size:11.5px; font-weight:700;
+    text-transform:uppercase; letter-spacing:.07em; color:var(--md-primary);
+  }
+  .form-section-title .hint { text-transform:none; letter-spacing:0; font-weight:500; }
+  .check { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; margin:4px 0; }
+  .modal-guide { max-height:260px; margin:10px 0 4px; }
+  .modal-actions {
+    display:flex; justify-content:flex-end; gap:8px;
+    padding-top:12px; margin-top:12px; border-top:1px solid var(--md-outline-variant);
+  }
   /* ---- Timeline / report / logs ---- */
   .timeline { max-height:520px; overflow:auto; }
   .event { display:grid; grid-template-columns:190px 170px 1fr; gap:10px; padding:8px 0; border-top:1px solid var(--md-outline-variant); font-size:12.5px; align-items:baseline; }
@@ -1528,7 +1813,7 @@ ${tokenMeta}
       <span class="brand-sub">· ${modeLabel}</span>
     </div>
     <div class="topbar-tools">
-      ${interactive ? `<span class="tool" id="projectTool"><label for="projectSelect">Project</label><select id="projectSelect"></select></span>` : ""}
+      ${interactive ? `<span class="tool" id="projectTool"><label for="projectSelect">Project</label><select id="projectSelect"></select><button id="addProjectBtn" class="btn" type="button" title="Add a local project" aria-haspopup="dialog">＋ Add project</button></span>` : ""}
       <span class="tool"><label for="runSelect">Run</label><select id="runSelect"></select></span>
       ${interactive ? `<span class="tool"><label for="refreshSelect">Refresh</label>
       <select id="refreshSelect">
@@ -1574,6 +1859,7 @@ ${tabs}
   ${timelineSection}
   ${reportSection}
 </div>
+${projectModal}
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script>
 (function () {

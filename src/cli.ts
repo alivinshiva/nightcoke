@@ -57,6 +57,7 @@ Options:
   --sonar-host <url>          SonarQube host URL for project add
   --sonar-candidate-key <key> Candidate SonarQube project key (SonarCloud Free)
   --github-repo <owner/repo>  GitHub repo for project add
+  --github-base-branch <name> GitHub base branch for project add
   --github-enabled            Enable GitHub PR integration for project add
   --test-command <cmd>        Override detected test command for project add
   --runs-dir <path>           Runs directory for project add
@@ -348,6 +349,7 @@ export async function main(
       "no-branch-analysis": { type: "boolean" },
       "github-enabled": { type: "boolean" },
       "github-repo": { type: "string" },
+      "github-base-branch": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -375,6 +377,7 @@ export async function main(
     noBranchAnalysis: values["no-branch-analysis"],
     githubEnabled: values["github-enabled"],
     githubRepo: values["github-repo"],
+    githubBaseBranch: values["github-base-branch"],
   };
   if (command === "project") {
     return runProjectCommand(positionals.slice(1), projectFlags);

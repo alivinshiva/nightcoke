@@ -1,12 +1,15 @@
 import { request as httpRequest } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { startDashboard, type DashboardServer } from "../src/dashboard/server";
 import { dashboardHtml } from "../src/dashboard/ui";
 import { readControl } from "../src/lib/control";
+import { summarizeStack } from "../src/lib/detect";
+import { loadConfigForProject } from "../src/lib/env";
 import { runProcess } from "../src/lib/exec";
+import { listProjects } from "../src/lib/projects";
 import { createRepairTask, createState, createTask, loadState, saveState } from "../src/lib/state";
 import type { CrewConfig } from "../src/types";
 import {
@@ -16,6 +19,7 @@ import {
   gitInit,
   startApiServer,
   tempDir,
+  withEnv,
   type ApiServer,
 } from "./helpers";
 
@@ -652,6 +656,167 @@ setInterval(() => {}, 1000);
   });
 });
 
+describe("interactive dashboard project onboarding", () => {
+  it("detects, adds, persists keys privately, and never leaks secrets", async () => {
+    const fixture = await makeFixture();
+    const home = await tempDir("nightcoke-dashboard-home-");
+    const target = await tempDir("nightcoke-dashboard-target-");
+    await gitInit(target);
+    await writeFile(
+      join(target, "package.json"),
+      JSON.stringify({
+        name: "dash-app",
+        scripts: { test: "vitest run" },
+        devDependencies: { typescript: "^5.7.0", vitest: "^3.0.0" },
+      }),
+      "utf8",
+    );
+    await writeFile(join(target, "index.ts"), "export const answer = 42;\n", "utf8");
+    await gitCommitAll(target, "initial");
+    const secretModel = "zai-dashboard-secret-123456";
+    const secretSonar = "sonar-dashboard-secret-654321";
+    const secretGithub = "ghp_dashboard_secret_abcdef";
+
+    await withEnv(
+      {
+        NIGHTCOKE_HOME: home,
+        XDG_CONFIG_HOME: undefined,
+        ZAI_API_KEY: undefined,
+        GROQ_API_KEY: undefined,
+        OPENROUTER_API_KEY: undefined,
+        DASHSCOPE_API_KEY: undefined,
+        TOKENHUB_API_KEY: undefined,
+        SONAR_TOKEN: undefined,
+        GITHUB_TOKEN: undefined,
+        NIGHTCOKE_GITHUB_TOKEN: undefined,
+      },
+      async () => {
+        const dash = await startDashboard({
+          runsDir: fixture.config.runsDir,
+          port: 0,
+          config: fixture.config,
+          listProjects: async () =>
+            (await listProjects()).map((profile) => ({
+              id: profile.id,
+              name: profile.name,
+              targetDir: profile.targetDir,
+              stack: summarizeStack(profile.stack),
+              sonarProjectKey: profile.sonar.projectKey || undefined,
+            })),
+          resolveProjectConfig: (projectId) =>
+            loadConfigForProject({ root: fixture.config.root, projectId }),
+        });
+        dashboards.push(dash);
+
+        // Project onboarding actions require the CSRF token like every other action.
+        const unauthorized = await fetch(`${dash.url}api/projects/detect`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ target }),
+        });
+        expect(unauthorized.status).toBe(403);
+
+        const detect = await post(dash, "/api/projects/detect", { target });
+        expect(detect.status).toBe(200);
+        const detected = (await detect.json()) as {
+          suggestedId: string;
+          summary: string;
+          guide: string;
+          defaults: { testCommand?: string; githubBaseBranch?: string };
+        };
+        expect(detected.suggestedId).toContain("nightcoke-dashboard-target");
+        expect(detected.summary).toContain("TypeScript");
+        expect(detected.guide).toContain("Requirements overview");
+        expect(detected.guide).toContain("Key storage and privacy");
+        expect(detected.defaults.testCommand).toBe("npm test");
+        expect(detected.defaults.githubBaseBranch).toBe("main");
+
+        const add = await post(dash, "/api/projects/add", {
+          target,
+          id: "dash-app",
+          name: "Dashboard App",
+          zaiApiKey: secretModel,
+          sonarToken: secretSonar,
+          githubToken: secretGithub,
+        });
+        expect(add.status).toBe(200);
+        const addBody = await add.text();
+        expect(addBody).not.toContain(secretModel);
+        expect(addBody).not.toContain(secretSonar);
+        expect(addBody).not.toContain(secretGithub);
+        const added = JSON.parse(addBody) as {
+          ok: boolean;
+          project: { id: string; name: string; stack: string };
+        };
+        expect(added.ok).toBe(true);
+        expect(added.project.id).toBe("dash-app");
+        expect(added.project.name).toBe("Dashboard App");
+        expect(added.project.stack).toContain("TypeScript");
+
+        // The new project appears in the dashboard payload and resolves its own config.
+        const run = await fetch(`${dash.url}api/run?project=dash-app`);
+        expect(run.status).toBe(200);
+        const runBody = await run.text();
+        expect(runBody).not.toContain(secretModel);
+        expect(runBody).not.toContain(secretSonar);
+        expect(runBody).not.toContain(secretGithub);
+        const payload = JSON.parse(runBody) as {
+          project: { id: string };
+          projects: Array<{ id: string }>;
+        };
+        expect(payload.project.id).toBe("dash-app");
+        expect(payload.projects.some((project) => project.id === "dash-app")).toBe(true);
+
+        // Keys are stored privately outside the target repo.
+        const projectsFile = join(home, "projects.json");
+        const secretsFile = join(home, "secrets.json");
+        expect((await stat(home)).mode & 0o777).toBe(0o700);
+        expect((await stat(projectsFile)).mode & 0o777).toBe(0o600);
+        expect((await stat(secretsFile)).mode & 0o777).toBe(0o600);
+        const profileText = await readFile(projectsFile, "utf8");
+        expect(profileText).not.toContain(secretModel);
+        expect(profileText).not.toContain(secretSonar);
+        expect(profileText).not.toContain(secretGithub);
+        const secretsText = await readFile(secretsFile, "utf8");
+        expect(secretsText).toContain(secretModel);
+        expect(secretsText).toContain(secretSonar);
+        expect(secretsText).toContain(secretGithub);
+
+        const loaded = await loadConfigForProject({
+          root: fixture.config.root,
+          projectId: "dash-app",
+        });
+        expect(loaded.projectId).toBe("dash-app");
+        expect(loaded.projectEnv?.ZAI_API_KEY).toBe(secretModel);
+        expect(loaded.sonar.token).toBe(secretSonar);
+        expect(loaded.github.token).toBe(secretGithub);
+
+        // Duplicate ids conflict unless force is requested, and keys are not echoed.
+        const duplicate = await post(dash, "/api/projects/add", {
+          target,
+          id: "dash-app",
+          zaiApiKey: secretModel,
+        });
+        expect(duplicate.status).toBe(409);
+        expect(await duplicate.text()).not.toContain(secretModel);
+
+        // Read-only dashboards expose no onboarding endpoint.
+        const readOnly = await startDashboard({ runsDir: fixture.runsDir, port: 0 });
+        dashboards.push(readOnly);
+        const readOnlyAdd = await fetch(`${readOnly.url}api/projects/add`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: new URL(readOnly.url).origin,
+          },
+          body: JSON.stringify({ target }),
+        });
+        expect(readOnlyAdd.status).toBe(405);
+      },
+    );
+  });
+});
+
 describe("redesigned crew control room UI", () => {
   it("renders sidebar navigation, theme control, refresh speed, hour presets, expandable tasks, and sonar embeds", async () => {
     const html = dashboardHtml({ token: "tok123", interactive: true });
@@ -664,6 +829,14 @@ describe("redesigned crew control room UI", () => {
     expect(html).toContain('id="themeToggle"');
     expect(html).toContain('id="projectSelect"');
     expect(html).toContain("nightcoke-project");
+    expect(html).toContain('id="addProjectBtn"');
+    expect(html).toContain('id="projectModal"');
+    expect(html).toContain('id="projectDetectBtn"');
+    expect(html).toContain('id="projectAddSubmit"');
+    expect(html).toContain("/api/projects/detect");
+    expect(html).toContain("/api/projects/add");
+    expect(html).toContain('type="password"');
+    expect(html).toContain("clearProjectKeyInputs");
     expect(html).toContain(':root[data-theme="light"]');
     expect(html).toContain('localStorage.getItem("nightcoke-theme")');
     expect(html).toContain('document.documentElement.setAttribute("data-theme"');
@@ -706,6 +879,9 @@ describe("redesigned crew control room UI", () => {
     expect(html).not.toContain('id="crewStart"');
     expect(html).not.toContain('class="nav-btn"');
     expect(html).not.toContain('data-auto-merge="green"');
+    expect(html).not.toContain('id="addProjectBtn"');
+    expect(html).not.toContain('id="projectModal"');
+    expect(html).not.toContain("/api/projects/add");
     expect(html).not.toContain("innerHTML");
   });
 });

@@ -45,6 +45,24 @@ export interface ProjectCommandFlags {
   noBranchAnalysis?: boolean;
   githubEnabled?: boolean;
   githubRepo?: string;
+  githubBaseBranch?: string;
+}
+
+export interface ProjectSecretsInput {
+  modelKeys?: Partial<Record<ModelKeyName, string>>;
+  sonarToken?: string;
+  githubToken?: string;
+}
+
+export interface AddProjectOptions {
+  interactive?: boolean;
+  loadDotEnv?: boolean;
+  quiet?: boolean;
+  /** When false, do not import keys from env/.env into the project store. */
+  importEnv?: boolean;
+  /** Base for the default .nightcoke/projects/<id>/runs location. */
+  runsRoot?: string;
+  inputSecrets?: ProjectSecretsInput;
 }
 
 function printGuide(stack: ProjectStack, targetDir: string, checks: Awaited<ReturnType<typeof collectRequirements>>): void {
@@ -159,7 +177,7 @@ function defaultGithub(stack: ProjectStack, flags: ProjectCommandFlags) {
     enabled,
     repo,
     apiBase: env.NIGHTCOKE_GITHUB_API_URL || "https://api.github.com",
-    baseBranch: stack.defaultBranch || env.NIGHTCOKE_GITHUB_BASE_BRANCH || "",
+    baseBranch: flags.githubBaseBranch || stack.defaultBranch || env.NIGHTCOKE_GITHUB_BASE_BRANCH || "",
     watchPrs: true,
     prAuthors: [],
     requireChecks: true,
@@ -170,6 +188,7 @@ function defaultGithub(stack: ProjectStack, flags: ProjectCommandFlags) {
 export async function buildProjectProfile(
   targetInput: string,
   flags: ProjectCommandFlags,
+  options: { runsRoot?: string } = {},
 ): Promise<{ profile: ProjectProfile; stack: ProjectStack; targetDir: string }> {
   const targetDir = await ensureTargetDir(targetInput);
   const stack = await detectProjectStack(targetDir);
@@ -182,12 +201,16 @@ export async function buildProjectProfile(
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) {
     throw new Error("Project id must start with a letter/number and contain only letters, numbers, dots, dashes, or underscores.");
   }
+  if (id.toLowerCase() === "default") {
+    throw new Error('Project id "default" is reserved for the .env configuration.');
+  }
   const name = (flags.name || basename(targetDir)).trim() || id;
   const testCommand = flags.testCommand ?? stack.testCommand;
   const repairCheckCommand = flags.repairCheck ?? testCommand;
+  const runsRoot = options.runsRoot ? resolve(options.runsRoot) : process.cwd();
   const runsDir = flags.runsDir
     ? resolve(process.cwd(), flags.runsDir)
-    : resolve(process.cwd(), ".nightcoke", "projects", id, "runs");
+    : resolve(runsRoot, ".nightcoke", "projects", id, "runs");
   const now = nowIso();
   const profile: ProjectProfile = {
     schemaVersion: 1,
@@ -215,42 +238,59 @@ export async function buildProjectProfile(
 export async function addProject(
   targetInput: string,
   flags: ProjectCommandFlags = {},
-  options: { interactive?: boolean; loadDotEnv?: boolean } = {},
+  options: AddProjectOptions = {},
 ): Promise<{ profile: ProjectProfile; secrets: ProjectSecrets }> {
   if (options.loadDotEnv !== false) loadDotEnv(resolve(process.cwd()));
   const targetDir = await ensureTargetDir(targetInput);
   const detected = await detectProjectStack(targetDir);
-  const envModelKeys = collectModelKeysFromEnv();
-  const hasModelKey = Object.keys(envModelKeys).length > 0;
-  const hasSonarToken = Boolean(process.env.SONAR_TOKEN?.trim());
+  const importEnv = options.importEnv !== false;
+  const envModelKeys = importEnv ? collectModelKeysFromEnv() : {};
+  const inputModelKeys = options.inputSecrets?.modelKeys ?? {};
+  const hasModelKey =
+    Object.values(envModelKeys).some(Boolean) || Object.values(inputModelKeys).some(Boolean);
+  const hasSonarToken = Boolean(
+    (importEnv && process.env.SONAR_TOKEN?.trim()) || options.inputSecrets?.sonarToken?.trim(),
+  );
   const checks = await collectRequirements({
     targetDir,
     stack: detected,
     hasModelKey,
     hasSonarToken,
   });
-  printGuide(detected, targetDir, checks);
+  if (!options.quiet) printGuide(detected, targetDir, checks);
 
   const interactive =
     Boolean(options.interactive) ||
-    (process.stdin.isTTY && Boolean(process.stdout.isTTY) && !flags.yes);
-  const built = await buildProjectProfile(targetInput, flags);
+    (process.stdin.isTTY && Boolean(process.stdout.isTTY) && !flags.yes && !options.quiet);
+  const built = await buildProjectProfile(targetInput, flags, { runsRoot: options.runsRoot });
   let profile = built.profile;
   const existing = await getProject(profile.id);
   if (existing && !flags.force) {
-    throw new Error(`Project "${profile.id}" already exists. Use --id <new-id> or --force to update it.`);
+    throw new Error(`Project "${profile.id}" already exists. Choose another id or enable force/--force to update it.`);
   }
   if (existing && flags.force) {
     profile = { ...profile, createdAt: existing.createdAt };
   }
 
   const secrets: ProjectSecrets = existing ? await getProjectSecrets(profile.id) : emptyProjectSecrets();
-  for (const [name, value] of Object.entries(envModelKeys)) {
-    if (value) secrets.modelKeys[name as ModelKeyName] = value;
+  if (importEnv) {
+    for (const [name, value] of Object.entries(envModelKeys)) {
+      if (value) secrets.modelKeys[name as ModelKeyName] = value;
+    }
+    if (process.env.SONAR_TOKEN?.trim()) secrets.sonarToken = process.env.SONAR_TOKEN.trim();
+    const envGithubToken = process.env.NIGHTCOKE_GITHUB_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || "";
+    if (envGithubToken) secrets.githubToken = envGithubToken;
   }
-  if (process.env.SONAR_TOKEN?.trim()) secrets.sonarToken = process.env.SONAR_TOKEN.trim();
-  const envGithubToken = process.env.NIGHTCOKE_GITHUB_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || "";
-  if (envGithubToken) secrets.githubToken = envGithubToken;
+  for (const name of MODEL_KEY_NAMES) {
+    const value = inputModelKeys[name]?.trim();
+    if (value) secrets.modelKeys[name] = value;
+  }
+  if (options.inputSecrets?.sonarToken?.trim()) {
+    secrets.sonarToken = options.inputSecrets.sonarToken.trim();
+  }
+  if (options.inputSecrets?.githubToken?.trim()) {
+    secrets.githubToken = options.inputSecrets.githubToken.trim();
+  }
 
   if (interactive) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -329,7 +369,7 @@ export async function addProject(
   }
   const saved = await saveProject(profile);
   await saveProjectSecrets(saved.id, secrets);
-  printAddedSummary(saved, secrets);
+  if (!options.quiet) printAddedSummary(saved, secrets);
   return { profile: saved, secrets };
 }
 
