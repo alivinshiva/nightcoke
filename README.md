@@ -378,6 +378,16 @@ External actions (maintainer, not stored in this repo):
 - [ ] Fill out the hackathon feedback form.
 - [ ] Demo video is intentionally excluded from this repository deliverable; if the submission page requires one, upload it separately.
 
+## AI tools used
+
+Besides **Tirion** (the headless Fixer worker that makes every runtime code change), this project uses:
+
+- **OpenCode** — AI coding agent used during development for implementation assistance, code review, test updates, and documentation.
+- **Omega** (`@future-agi/omega-core`) — agent framework used by the Scout, Repair triage, and Reporter agents, plus the morning-report incident workflow.
+- **Model providers** configured through Tirion/Omega: Z.ai GLM Flash, Groq, and OpenRouter fallback models.
+
+No other AI coding tools were used to build this repository.
+
 ## Built with
 
 - **Tirion** — primary coding tool and headless Fixer worker.
